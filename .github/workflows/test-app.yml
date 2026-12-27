@@ -2,7 +2,7 @@ name: Test app
 
 on:
   push:
-    branches: ['claude/bugfixes']
+    branches: ['claude/**']
   workflow_dispatch:
 
 permissions:
@@ -20,11 +20,21 @@ jobs:
         shell: powershell
         run: |
           cmd /c "git show v1.4.12:DailyTasks.ps1 > $env:RUNNER_TEMP\old.ps1"
-          ./tools/tests/run-snooze.ps1 -Script "$env:RUNNER_TEMP\old.ps1"
+          ./tools/tests/run.ps1 -Script "$env:RUNNER_TEMP\old.ps1"
           Write-Host "old version: $LASTEXITCODE failed checks"
           exit 0
       - name: Snooze across midnight (this branch)
         shell: powershell
         run: |
-          ./tools/tests/run-snooze.ps1
+          ./tools/tests/run.ps1
+          exit $LASTEXITCODE
+      - name: Calendar files and Todoist
+        shell: powershell
+        run: |
+          ./tools/tests/run.ps1 -Body integrations
+          exit $LASTEXITCODE
+      - name: Redesigned screens
+        shell: powershell
+        run: |
+          ./tools/tests/run.ps1 -Body design
           exit $LASTEXITCODE

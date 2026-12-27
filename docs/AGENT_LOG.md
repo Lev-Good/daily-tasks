@@ -1,5 +1,17 @@
 # Agent Log
 
+## 2026-12-27 — v1.5.0: redesign, calendar files, Todoist
+
+### Done
+- New main window and task dialog; `ExternalId` on imported tasks; ICS import/export; Todoist pull + close/reopen (token stored with DPAPI).
+- Fixed: settings.json not rewritten after first save; drag reorder on a fixed-size array. 1.4.13 was never published, so its fixes ship here.
+
+### Tests
+- CI on Windows (`tools/tests/run.ps1`): snooze, integrations (stand-in Todoist server), redesigned screens; launcher under `Restricted`.
+- The developer installed a test build and reported it works well. Real Todoist account not confirmed.
+
+---
+
 ## 2026-12-27 — v1.4.13: startup under Restricted policy, snooze across midnight, dark mode
 
 ### Done
