@@ -1,0 +1,40 @@
+name: Test app
+
+on:
+  push:
+    branches: ['claude/bugfixes']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Snooze across midnight (old version, expected to fail)
+        shell: powershell
+        run: |
+          cmd /c "git show origin/main:DailyTasks.ps1 > $env:RUNNER_TEMP\old.ps1"
+          ./tools/tests/run-snooze.ps1 -Script "$env:RUNNER_TEMP\old.ps1"
+          Write-Host "old version: $LASTEXITCODE failed checks"
+          exit 0
+      - name: Snooze across midnight (this branch)
+        shell: powershell
+        run: |
+          ./tools/tests/run-snooze.ps1
+          exit $LASTEXITCODE
+      - name: Screenshots
+        shell: powershell
+        run: ./tools/shots/run.ps1
+      - shell: bash
+        run: |
+          git config user.name github-actions
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add shots
+          git commit -m "Add UI screenshots" || exit 0
+          git push

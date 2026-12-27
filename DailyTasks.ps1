@@ -580,17 +580,17 @@ function New-TaskView($t, $today, [bool]$isToday) {
     } elseif ($isToday) {
         $ts = Get-TimeSpanSafe $t.Time
         if ($null -eq $ts) {
-            $timeLeft = ''; $timeBrush = '#6B7280'; $timeLeftBrush = '#6B7280'
+            $timeLeft = ''; $timeBrush = $script:ThemeTokens['MUT']; $timeLeftBrush = $script:ThemeTokens['MUT']
         } else {
-            $tgt = [datetime]::Today.Add($ts)
+            $tgt = (Get-Date).Date.Add($ts)
             $diff = $tgt - (Get-Date)
             if ($diff.TotalSeconds -gt 0 -and $diff.TotalHours -ge 1) {
                 $timeLeft = 'בעוד ' + [math]::Ceiling($diff.TotalHours) + ' שעות'
-                $timeBrush = '#374151'; $timeLeftBrush = '#6B7280'
+                $timeBrush = $script:ThemeTokens['TEXT2']; $timeLeftBrush = $script:ThemeTokens['MUT']
             } elseif ($diff.TotalSeconds -gt 0) {
                 $min = [math]::Max(1, [int][math]::Ceiling($diff.TotalMinutes))
                 $timeLeft = 'בעוד ' + $min + ' דקות'
-                $timeBrush = '#374151'; $timeLeftBrush = '#6B7280'
+                $timeBrush = $script:ThemeTokens['TEXT2']; $timeLeftBrush = $script:ThemeTokens['MUT']
             } else {
                 $timeLeft = 'הגיע הזמן / באיחור'
                 $timeBrush = '#EF4444'; $timeLeftBrush = '#EF4444'
@@ -598,7 +598,7 @@ function New-TaskView($t, $today, [bool]$isToday) {
         }
     } else {
         $timeLeft = ''
-        $timeBrush = '#6B7280'; $timeLeftBrush = '#6B7280'
+        $timeBrush = $script:ThemeTokens['MUT']; $timeLeftBrush = $script:ThemeTokens['MUT']
     }
     return [pscustomobject]@{
         Id = $t.Id
@@ -716,10 +716,12 @@ function Handle-ListClick($s, $e) {
     }
 }
 
-function Mark-TaskDone([string]$id, [bool]$done = $true, [switch]$Silent) {
+# $day is the occurrence being marked. It differs from the current date when a
+# reminder that was snoozed before midnight is completed after it.
+function Mark-TaskDone([string]$id, [bool]$done = $true, [switch]$Silent, [string]$day = '') {
     $t = Find-TaskById $id
     if ($null -eq $t) { return }
-    $today = Get-TodayStr
+    $today = if ($day) { $day } else { Get-TodayStr }
     if ($done) {
         if (-not $t.Completed.ContainsKey($today)) { $t.Completed[$today] = $true }
     } else {
@@ -897,7 +899,7 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     }
 
     $notifyCheck = New-Object System.Windows.Controls.CheckBox
-    $notifyCheck.Content = 'התראה'
+    $notifyCheck.Content = 'הצגת הודעה קופצת'
     $notifyCheck.FontSize = 14
     $notifyCheck.IsChecked = $true
     if ($null -ne $existing) { $notifyCheck.IsChecked = $existing.Notify }
@@ -963,7 +965,7 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     $addRowBtn.FontSize = 13
     $addRowBtn.Padding = New-Object System.Windows.Thickness(12, 6, 12, 6)
     $addRowBtn.Background = Get-Brush '#EEF2FF'
-    $addRowBtn.Foreground = Get-Brush '#4F46E5'
+    $addRowBtn.Foreground = Get-Brush $script:ThemeTokens['ACCENT']
     $addRowBtn.BorderThickness = New-Object System.Windows.Thickness(0)
     $addRowBtn.Cursor = 'Hand'
     $addRowBtn.HorizontalAlignment = 'Left'
@@ -1567,8 +1569,8 @@ function Snooze-Toast($win, [int]$minutes) {
     foreach ($id in $ids) {
         $t = Find-TaskById $id
         if ($null -eq $t) { continue }
-        if ($t.Completed.ContainsKey($today)) { continue }
-        $script:Snoozed[$id] = (Get-Date).AddMinutes($minutes)
+        if ($t.Completed.ContainsKey($data.Day)) { continue }
+        $script:Snoozed[$id] = [pscustomobject]@{ Until = (Get-Date).AddMinutes($minutes); Day = $data.Day }
         if ($script:NotifiedIds.ContainsKey($today)) {
             $script:NotifiedIds[$today] = @($script:NotifiedIds[$today] | Where-Object { $_ -ne $id })
         }
@@ -1583,11 +1585,11 @@ function Complete-AllFromToast($win) {
     foreach ($id in $ids) {
         $t = Find-TaskById $id
         if ($null -eq $t) { continue }
-        if ($t.Completed.ContainsKey((Get-TodayStr))) { continue }
-        Mark-TaskDone $id $true -Silent
+        if ($t.Completed.ContainsKey($data.Day)) { continue }
+        Mark-TaskDone $id $true -Silent -day $data.Day
         if (-not $firstDone) { $firstDone = $true }
     }
-    if ($firstDone) {
+    if ($firstDone -and $data.Day -eq (Get-TodayStr)) {
         $todayTasks = @($script:Tasks | Where-Object { Test-TodayTask $_ })
         $remaining = @($todayTasks | Where-Object { -not $_.Completed.ContainsKey((Get-TodayStr)) })
         if ($remaining.Count -eq 0) {
@@ -1600,14 +1602,17 @@ function Complete-AllFromToast($win) {
     Close-Toast $win
 }
 
-function Show-Notifications([object[]]$taskList) {
+function Show-Notifications([object[]]$taskList, [string]$day = '') {
     if ($null -eq $taskList -or $taskList.Count -eq 0) { return }
     $today = Get-TodayStr
+    if (-not $day) { $day = $today }
     $ids = @()
     $shouldSound = $false
     foreach ($t in $taskList) {
         $ids += $t.Id
         $shouldSound = $script:SoundEnabled
+        # A carried-over reminder must not swallow today's own occurrence.
+        if ($day -ne $today) { continue }
         if (-not $script:NotifiedIds.ContainsKey($today)) { $script:NotifiedIds[$today] = @() }
         if ($script:NotifiedIds[$today] -notcontains $t.Id) {
             $script:NotifiedIds[$today] = @($script:NotifiedIds[$today]) + $t.Id
@@ -1623,6 +1628,7 @@ function Show-Notifications([object[]]$taskList) {
             Rows = @()
             Multi = $false
             TaskIds = @($one.Id)
+            Day = $day
             DoneCount = 0
         }
     } else {
@@ -1637,6 +1643,7 @@ function Show-Notifications([object[]]$taskList) {
             Rows = @($rows)
             Multi = $true
             TaskIds = @($sorted.Id)
+            Day = $day
             DoneCount = 0
         }
     }
@@ -1652,8 +1659,10 @@ function Handle-RowDone($rb) {
         if ($null -eq $row) { return }
         $t = Find-TaskById $row.Id
         if ($null -eq $t) { return }
-        if ($t.Completed.ContainsKey((Get-TodayStr))) { return }
-        Mark-TaskDone $t.Id $true -Silent
+        $win = [System.Windows.Window]::GetWindow($rb)
+        $data = $win.Tag
+        if ($t.Completed.ContainsKey($data.Day)) { return }
+        Mark-TaskDone $t.Id $true -Silent -day $data.Day
         $rb.IsEnabled = $false
         $rb.Opacity = 0.55
         $txt = $rb.Content
@@ -1661,16 +1670,16 @@ function Handle-RowDone($rb) {
             $txt.Text = '✓ ' + $row.Title
             $txt.Foreground = Get-Brush '#10B981'
         }
-        $win = [System.Windows.Window]::GetWindow($rb)
-        $data = $win.Tag
         $data.DoneCount++
         $todayTasks = @($script:Tasks | Where-Object { Test-TodayTask $_ })
         $remaining = @($todayTasks | Where-Object { -not $_.Completed.ContainsKey((Get-TodayStr)) })
-        if ($remaining.Count -eq 0) {
-            Celebrate-Confetti 90 'כל המשימות הושלמו!' -Dim
-            Play-SuccessSound
-        } else {
-            Celebrate-Confetti 14 ''
+        if ($data.Day -eq (Get-TodayStr)) {
+            if ($remaining.Count -eq 0) {
+                Celebrate-Confetti 90 'כל המשימות הושלמו!' -Dim
+                Play-SuccessSound
+            } else {
+                Celebrate-Confetti 14 ''
+            }
         }
         if ($data.Multi -and $data.DoneCount -ge $data.TaskIds.Count) {
             $closeTimer = New-Object System.Windows.Threading.DispatcherTimer
@@ -1694,16 +1703,28 @@ function On-Tick {
         $cut = $now.AddMinutes(-0.5)
         $expired = @()
         foreach ($k in @($script:Snoozed.Keys)) {
-            if ($script:Snoozed[$k] -le $cut) {
+            if ($script:Snoozed[$k].Until -le $cut) {
                 $expired += $k
             }
         }
+        # Snoozes that crossed midnight no longer match "today's" schedule, so
+        # they are shown directly, grouped by the day they belong to.
+        $carried = @{}
         foreach ($id in $expired) {
+            $day = $script:Snoozed[$id].Day
             $script:Snoozed.Remove($id)
-            if ($script:NotifiedIds.ContainsKey($today)) {
-                $script:NotifiedIds[$today] = @($script:NotifiedIds[$today] | Where-Object { $_ -ne $id })
+            if ($day -eq $today) {
+                if ($script:NotifiedIds.ContainsKey($today)) {
+                    $script:NotifiedIds[$today] = @($script:NotifiedIds[$today] | Where-Object { $_ -ne $id })
+                }
+                continue
             }
+            $t = Find-TaskById $id
+            if ($null -eq $t -or -not $t.Notify -or $t.Completed.ContainsKey($day)) { continue }
+            if (-not $carried.ContainsKey($day)) { $carried[$day] = @() }
+            $carried[$day] = @($carried[$day]) + $t
         }
+        foreach ($day in @($carried.Keys)) { Show-Notifications $carried[$day] $day }
         $due = @()
         $nowDow = [int]$now.DayOfWeek
         foreach ($t in $script:Tasks) {
@@ -1718,7 +1739,7 @@ function On-Tick {
             if ($script:NotifiedIds.ContainsKey($today) -and $script:NotifiedIds[$today] -contains $t.Id) { continue }
             $ts = Get-TimeSpanSafe $t.Time
             if ($null -eq $ts) { continue }
-            $target = [datetime]::Today.Add($ts)
+            $target = (Get-Date).Date.Add($ts)
             if ($t.RemindBefore -gt 0) { $target = $target.AddMinutes(-$t.RemindBefore) }
             if ($now -ge $target) {
                 $due += $t
@@ -1747,7 +1768,7 @@ function Initialize-Notified {
         if ($t.Completed.ContainsKey($today)) { continue }
         $ts = Get-TimeSpanSafe $t.Time
         if ($null -eq $ts) { continue }
-        $target = [datetime]::Today.Add($ts)
+        $target = (Get-Date).Date.Add($ts)
         if ($t.RemindBefore -gt 0) { $target = $target.AddMinutes(-$t.RemindBefore) }
         if ($now -ge $target) { $already += $t.Id }
     }
@@ -1868,6 +1889,7 @@ function Show-MissedToast([string[]]$ids) {
             Rows = @($rows)
             Multi = $true
             TaskIds = @($tasks.Id)
+            Day = Get-TodayStr
             DoneCount = 0
         }
         $win = Build-ToastWindow $data
@@ -2296,6 +2318,72 @@ $script:MainXaml = @'
         </Setter.Value>
       </Setter>
     </Style>
+    <!-- The stock ComboBox and DatePicker templates ignore the theme and stay white in dark mode. -->
+    <Style TargetType="ComboBox">
+      <Setter Property="Foreground" Value="@TEXT@"/>
+      <Setter Property="Background" Value="@INPUT@"/>
+      <Setter Property="BorderBrush" Value="@BORDER@"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="MaxDropDownHeight" Value="240"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <ToggleButton Focusable="False" ClickMode="Press" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType="ToggleButton">
+                    <Border x:Name="bd" Background="@INPUT@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="8">
+                      <Path Data="M 0,0 L 4,4 L 8,0" Stroke="@MUT@" StrokeThickness="1.5" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="@THUMBH@"/></Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" IsHitTestVisible="False" Margin="10,6,26,6" VerticalAlignment="Center"/>
+              <Popup x:Name="PART_Popup" Placement="Bottom" AllowsTransparency="True" Focusable="False" IsOpen="{TemplateBinding IsDropDownOpen}">
+                <Border Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="8" Padding="3" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
+                  </ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ComboBoxItem">
+      <Setter Property="Foreground" Value="@TEXT@"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBoxItem">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="6" Padding="8,5">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="bd" Property="Background" Value="@HOVER2@"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="DatePicker">
+      <Setter Property="Foreground" Value="@TEXT@"/>
+      <Setter Property="Background" Value="@INPUT@"/>
+      <Setter Property="BorderBrush" Value="@BORDER@"/>
+    </Style>
+    <Style TargetType="DatePickerTextBox">
+      <Setter Property="Foreground" Value="@TEXT@"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="DatePickerTextBox">
+            <ScrollViewer x:Name="PART_ContentHost" Background="Transparent" VerticalAlignment="Center"/>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
     <Style TargetType="CheckBox">
       <Setter Property="Foreground" Value="@TEXT2@"/>
       <Setter Property="Cursor" Value="Hand"/>
@@ -2541,7 +2629,7 @@ $script:MainXaml = @'
               <TextBlock x:Name="HeroText" Text="0 מתוך 0 הושלמו" FontSize="22" FontWeight="Bold" Foreground="@TEXT@" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
               <TextBlock x:Name="HeroStreak" Text="" FontSize="12" Foreground="@MUT@" Margin="0,3,0,0"/>
             </StackPanel>
-            <TextBlock x:Name="HeroPct" Grid.Column="1" Text="0%" FontSize="36" FontWeight="ExtraBold" Foreground="@ACCENT@" VerticalAlignment="Center" Opacity="0.95"/>
+            <TextBlock x:Name="HeroPct" FlowDirection="LeftToRight" Grid.Column="1" Text="0%" FontSize="36" FontWeight="ExtraBold" Foreground="@ACCENT@" VerticalAlignment="Center" Opacity="0.95"/>
           </Grid>
           <Grid Grid.Row="2" Margin="0,12,0,0">
             <Border Background="@TRACK@" CornerRadius="6" Height="12"/>
@@ -2681,7 +2769,7 @@ $script:MainXaml = @'
                       <Border Background="@PILL@" CornerRadius="7" Padding="8,2">
                         <TextBlock Text="{Binding RepeatDisplay}" FontSize="10.5" Foreground="@MUT@"/>
                       </Border>
-                      <TextBlock Text="&#xEA8F;" FontFamily="Segoe MDL2 Assets" FontSize="11" Margin="6,1,0,0" Visibility="{Binding BellVisibility}" ToolTip="מפעילה התראה"/>
+                      <TextBlock Text="&#xEA8F;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="@MUT@" Margin="6,1,0,0" Visibility="{Binding BellVisibility}" ToolTip="מפעילה התראה"/>
                     </StackPanel>
                   </StackPanel>
                   <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="10,0,10,0" HorizontalAlignment="Center" MinWidth="58">
@@ -2735,7 +2823,7 @@ $script:MainXaml = @'
                   </Grid.ColumnDefinitions>
                   <TextBlock Text="&#xE767;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="@MUT@" VerticalAlignment="Center" ToolTip="עוצמת הצליל"/>
                   <Slider x:Name="SoundVolumeSlider" Grid.Column="1" Minimum="0" Maximum="100" Value="70" VerticalAlignment="Center" Margin="8,0" ToolTip="עוצמת צליל ההתראה"/>
-                  <TextBlock x:Name="SoundVolumeLabel" Grid.Column="2" Text="70%" FontSize="11" Foreground="@MUT@" VerticalAlignment="Center" MinWidth="32" TextAlignment="Right"/>
+                  <TextBlock x:Name="SoundVolumeLabel" FlowDirection="LeftToRight" Grid.Column="2" Text="70%" FontSize="11" Foreground="@MUT@" VerticalAlignment="Center" MinWidth="32" TextAlignment="Right"/>
                 </Grid>
                 <TextBlock Text="ערכת צבעים" FontSize="11.5" Margin="0,12,0,4" HorizontalAlignment="Right" FontWeight="SemiBold" Foreground="@MUT@"/>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
