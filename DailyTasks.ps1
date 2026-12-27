@@ -59,6 +59,13 @@ $script:Filter = 'today'
 $script:ThemeMode = 'auto'
 $script:IsDark = $false
 $script:SampleAdded = $false
+$script:TodoistBase = 'https://api.todoist.com/api/v1'
+$script:TodoistToken = ''
+$script:TodoistPendingClose = @()
+$script:TodoistPendingReopen = @()
+$script:TodoistHidden = @()
+$script:TodoistJob = $null
+$script:TodoistLastSync = [datetime]::MinValue
 $script:SurfaceCard = '#FFFFFF'
 $script:ThemeTokens = @{}
 $script:ResolvedMainXaml = $null
@@ -272,6 +279,10 @@ function Load-Settings {
             if ($null -ne $s -and $null -ne $s.NotifySound) { $script:NotifySound = [string]$s.NotifySound }
             if ($null -ne $s -and $null -ne $s.NotifyVolume) { $script:NotifyVolume = [int]$s.NotifyVolume }
             if ($null -ne $s -and $null -ne $s.SampleAdded) { $script:SampleAdded = [bool]$s.SampleAdded }
+            if ($null -ne $s -and $s.TodoistToken) { $script:TodoistToken = [string]$s.TodoistToken }
+            foreach ($n in 'TodoistPendingClose', 'TodoistPendingReopen', 'TodoistHidden') {
+                if ($null -ne $s -and $s.$n) { Set-Variable -Scope Script -Name $n -Value @($s.$n | ForEach-Object { [string]$_ }) }
+            }
         } catch { Write-Log ('Load-Settings: ' + $_.Exception.Message) }
     }
     # Normalize loaded values against the available sound profiles.
@@ -284,12 +295,12 @@ function Load-Settings {
 
 function Save-Settings {
     try {
-        $s = [pscustomobject]@{ Sound = [bool]$script:SoundEnabled; NotifySound = [string]$script:NotifySound; NotifyVolume = [int]$script:NotifyVolume; StartMinimized = [bool]$script:StartMinimized; ShowToastsFullscreen = [bool]$script:ShowToastsFullscreen; Theme = [string]$script:ThemeMode; SampleAdded = [bool]$script:SampleAdded }
+        $s = [pscustomobject]@{ Sound = [bool]$script:SoundEnabled; NotifySound = [string]$script:NotifySound; NotifyVolume = [int]$script:NotifyVolume; StartMinimized = [bool]$script:StartMinimized; ShowToastsFullscreen = [bool]$script:ShowToastsFullscreen; Theme = [string]$script:ThemeMode; SampleAdded = [bool]$script:SampleAdded; TodoistToken = [string]$script:TodoistToken; TodoistPendingClose = @($script:TodoistPendingClose); TodoistPendingReopen = @($script:TodoistPendingReopen); TodoistHidden = @($script:TodoistHidden) }
         $json = $s | ConvertTo-Json
         $tmp = $script:SettingsFile + '.tmp'
         [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
         if (Test-Path -LiteralPath $script:SettingsFile) {
-            [System.IO.File]::Replace($tmp, $script:SettingsFile, $null)
+            [System.IO.File]::Replace($tmp, $script:SettingsFile, [System.Management.Automation.Language.NullString]::Value)
         } else {
             [System.IO.File]::Move($tmp, $script:SettingsFile)
         }
@@ -709,6 +720,11 @@ function Handle-ListClick($s, $e) {
             $r = Show-MessageDialog "למחוק את המשימה '$($t.Title)'?" 'מחיקת משימה' -Confirm
             if ($r -eq 'yes') {
                 $script:Tasks = @($script:Tasks | Where-Object { $_.Id -ne $t.Id })
+                if ([string]$t.ExternalId -like 'todoist:*') {
+                    # Deleting here does not delete in Todoist, so remember not to bring it back.
+                    $script:TodoistHidden = @($script:TodoistHidden) + ([string]$t.ExternalId).Substring(8)
+                    Save-Settings
+                }
                 Save-Tasks
                 Refresh-List
             }
@@ -728,6 +744,7 @@ function Mark-TaskDone([string]$id, [bool]$done = $true, [switch]$Silent, [strin
         if ($t.Completed.ContainsKey($today)) { $t.Completed.Remove($today) }
     }
     Save-Tasks
+    Add-TodoistChange $t $done
     if ($done -and -not $Silent) {
         $todayTasks = @($script:Tasks | Where-Object { Test-TodayTask $_ })
         if ($todayTasks.Count -gt 0) {
@@ -1748,6 +1765,7 @@ function On-Tick {
         if ($due.Count -gt 0) {
             Show-Notifications $due
         }
+        if (($now - $script:TodoistLastSync).TotalMinutes -ge 15) { Start-TodoistSync }
         # Keep the "בעוד X דקות" counters fresh without losing the scroll position.
         if ($script:Window.IsVisible) { Refresh-List }
     } catch { Write-Log ('On-Tick: ' + $_.Exception.ToString()) }
@@ -2282,6 +2300,401 @@ function Close-DialogOverlay {
     $script:DlgSaveAction = $null
     $script:DlgResult = $null
     if ($null -ne $script:DlgFrame) { $script:DlgFrame.Continue = $false; $script:DlgFrame = $null }
+}
+
+# ---------------------------------------------------------------------------
+# Integrations: calendar files (ICS) and Todoist
+# ---------------------------------------------------------------------------
+
+function New-ImportedTask([string]$externalId, [string]$title, [string]$desc, [string]$time, [string]$repeat, $days, [string]$date, [bool]$notify, [int]$remind) {
+    [pscustomobject]@{
+        Id = [Guid]::NewGuid().ToString(); Title = $title; Description = $desc; Time = $time
+        Repeat = $repeat; Days = @($days); Date = $date; Completed = @{}
+        Notify = $notify; Sound = $true; RemindBefore = $remind; ExternalId = $externalId
+    }
+}
+
+function ConvertFrom-IcsText([string]$s) {
+    return [regex]::Replace($s, '\\(.)', { param($m) if ($m.Groups[1].Value -ieq 'n') { "`n" } else { $m.Groups[1].Value } })
+}
+
+function ConvertTo-IcsText([string]$s) {
+    if ($null -eq $s) { return '' }
+    return $s.Replace('\', '\\').Replace(';', '\;').Replace(',', '\,').Replace("`r`n", '\n').Replace("`n", '\n')
+}
+
+# Returns @{ When = local DateTime; HasTime = bool } or $null.
+function ConvertFrom-IcsDate([string]$value, [string]$tzid) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParseExact($value, 'yyyyMMdd', $inv, 'None', [ref]$d)) { return @{ When = $d; HasTime = $false } }
+    $utc = $value.EndsWith('Z')
+    if (-not [datetime]::TryParseExact($value.TrimEnd('Z'), 'yyyyMMddTHHmmss', $inv, 'None', [ref]$d)) { return $null }
+    if ($utc) {
+        $d = [datetime]::SpecifyKind($d, 'Utc').ToLocalTime()
+    } elseif ($tzid) {
+        if ($tzid -eq 'Asia/Jerusalem') { $tzid = 'Israel Standard Time' }
+        # Unknown zone names (.NET Framework has no IANA table) are read as local time.
+        try { $d = [TimeZoneInfo]::ConvertTime($d, [TimeZoneInfo]::FindSystemTimeZoneById($tzid), [TimeZoneInfo]::Local) } catch {}
+    }
+    return @{ When = $d; HasTime = $true }
+}
+
+# Adds the events / to-dos of a calendar file. Returns @{ Added; Skipped }.
+function Import-IcsText([string]$text) {
+    $added = 0; $skipped = 0
+    $lines = ($text -replace "`r`n", "`n" -replace "`n[ `t]", '') -split "`n"
+    $item = $null; $nested = 0; $trigger = 0
+    $codes = @{ SU = 0; MO = 1; TU = 2; WE = 3; TH = 4; FR = 5; SA = 6 }
+    foreach ($line in $lines) {
+        if ($null -eq $item) {
+            if ($line -eq 'BEGIN:VEVENT' -or $line -eq 'BEGIN:VTODO') { $item = @{}; $nested = 0; $trigger = 0 }
+            continue
+        }
+        if ($line.StartsWith('BEGIN:')) { $nested++; continue }
+        if ($nested -gt 0) {
+            if ($line.StartsWith('END:')) { $nested-- }
+            elseif ($line -match '^TRIGGER[^:]*:-PT(\d+)M$') { $trigger = [int]$Matches[1] }
+            continue
+        }
+        if ($line -ne 'END:VEVENT' -and $line -ne 'END:VTODO') {
+            if ($line -match '^([A-Za-z-]+)((?:;[^:;=]+=(?:"[^"]*"|[^:;]*))*):(.*)$') {
+                $name = $Matches[1].ToUpper(); $params = $Matches[2]; $value = $Matches[3]
+                $item[$name] = $value
+                if ($params -match 'TZID="?([^";]+)') { $item["$name.TZID"] = $Matches[1] }
+            }
+            continue
+        }
+
+        $v = $item; $item = $null
+        $title = (ConvertFrom-IcsText ([string]$v['SUMMARY'])).Trim()
+        $startKey = if ($v['DTSTART']) { 'DTSTART' } else { 'DUE' }
+        $when = ConvertFrom-IcsDate ([string]$v[$startKey]) ([string]$v["$startKey.TZID"])
+        if (-not $title -or $null -eq $when -or $v['RECURRENCE-ID'] -or @('CANCELLED', 'COMPLETED') -contains $v['STATUS']) { $skipped++; continue }
+
+        $repeat = 'Once'; $days = @()
+        if ($v['RRULE']) {
+            $r = @{}
+            foreach ($part in ([string]$v['RRULE']) -split ';') { $kv = $part -split '=', 2; $r[$kv[0]] = $kv[1] }
+            $extra = @($r.Keys | Where-Object { @('FREQ', 'INTERVAL', 'BYDAY', 'WKST') -notcontains $_ })
+            $simple = ($extra.Count -eq 0) -and (-not $r['INTERVAL'] -or $r['INTERVAL'] -eq '1')
+            $byDay = @()
+            if ($r['BYDAY']) {
+                foreach ($c in $r['BYDAY'] -split ',') { if ($codes.ContainsKey($c)) { $byDay += $codes[$c] } else { $simple = $false } }
+            }
+            # Anything the app cannot express exactly is skipped, never approximated.
+            if (-not $simple -or @('DAILY', 'WEEKLY') -notcontains $r['FREQ']) { $skipped++; continue }
+            if ($r['FREQ'] -eq 'DAILY' -and $byDay.Count -eq 0) { $repeat = 'Daily' }
+            else {
+                $repeat = 'Weekly'
+                $days = if ($byDay.Count) { $byDay } else { @([int]$when.When.DayOfWeek) }
+            }
+        } elseif ($when.When.Date -lt (Get-Date).Date) { $skipped++; continue }
+
+        $uid = [string]$v['UID']
+        if (-not $uid) { $uid = "$title|$($v[$startKey])" }
+        $known = @($script:Tasks | Where-Object { $_.ExternalId -eq "ics:$uid" -or "dailytasks-$($_.Id)" -eq $uid })
+        if ($known.Count -gt 0) { $skipped++; continue }
+
+        $time = if ($when.HasTime) { $when.When.ToString('HH:mm') } else { '09:00' }
+        $remind = if (@(5, 10, 30) -contains $trigger) { $trigger } else { 0 }
+        $desc = (ConvertFrom-IcsText ([string]$v['DESCRIPTION'])).Trim()
+        $task = New-ImportedTask "ics:$uid" $title $desc $time $repeat $days $when.When.ToString('yyyy-MM-dd') $when.HasTime $remind
+        $script:Tasks = @($script:Tasks) + $task
+        $added++
+    }
+    return @{ Added = $added; Skipped = $skipped }
+}
+
+# Lines longer than 75 bytes are folded, never in the middle of a character.
+function Format-IcsLine([string]$line) {
+    $out = New-Object System.Text.StringBuilder
+    $bytes = 0
+    $e = [Globalization.StringInfo]::GetTextElementEnumerator($line)
+    while ($e.MoveNext()) {
+        $ch = $e.GetTextElement()
+        $n = [Text.Encoding]::UTF8.GetByteCount($ch)
+        if ($bytes + $n -gt 74) { [void]$out.Append("`r`n "); $bytes = 1 }
+        [void]$out.Append($ch); $bytes += $n
+    }
+    return $out.ToString()
+}
+
+function Export-IcsText {
+    $codes = 'SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'
+    $stamp = [datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+    $lines = @('BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Lev-Good//DailyTasks//HE')
+    foreach ($t in $script:Tasks) {
+        $ts = Get-TimeSpanSafe $t.Time
+        if ($null -eq $ts) { continue }
+        $day = (Get-Date).Date
+        if ($t.Repeat -eq 'Once') {
+            if ($t.Completed.Count -gt 0) { continue }
+            $d = [datetime]::MinValue
+            if (-not [datetime]::TryParseExact([string]$t.Date, 'yyyy-MM-dd', $null, 'None', [ref]$d)) { continue }
+            $day = $d
+        } elseif ($t.Repeat -eq 'Weekly') {
+            if (@($t.Days).Count -eq 0) { continue }
+            while (@($t.Days) -notcontains [int]$day.DayOfWeek) { $day = $day.AddDays(1) }
+        }
+        $lines += 'BEGIN:VEVENT'
+        $lines += "UID:dailytasks-$($t.Id)"
+        $lines += "DTSTAMP:$stamp"
+        $lines += 'DTSTART:' + $day.Add($ts).ToString("yyyyMMdd'T'HHmmss")
+        $lines += 'DURATION:PT15M'
+        $lines += 'SUMMARY:' + (ConvertTo-IcsText $t.Title)
+        if ($t.Description) { $lines += 'DESCRIPTION:' + (ConvertTo-IcsText $t.Description) }
+        if ($t.Repeat -eq 'Daily') { $lines += 'RRULE:FREQ=DAILY' }
+        if ($t.Repeat -eq 'Weekly') { $lines += 'RRULE:FREQ=WEEKLY;BYDAY=' + ((@($t.Days) | ForEach-Object { $codes[$_] }) -join ',') }
+        if ($t.Notify) {
+            $lines += 'BEGIN:VALARM', 'ACTION:DISPLAY', ('DESCRIPTION:' + (ConvertTo-IcsText $t.Title)), "TRIGGER:-PT$([int]$t.RemindBefore)M", 'END:VALARM'
+        }
+        $lines += 'END:VEVENT'
+    }
+    $lines += 'END:VCALENDAR'
+    return (@($lines | ForEach-Object { Format-IcsLine $_ }) -join "`r`n") + "`r`n"
+}
+
+# The token is encrypted with DPAPI: only this Windows user can read it back.
+function Protect-Token([string]$plain) {
+    return ConvertFrom-SecureString (ConvertTo-SecureString $plain -AsPlainText -Force)
+}
+function Unprotect-Token([string]$enc) {
+    try {
+        $sec = ConvertTo-SecureString $enc
+        return (New-Object System.Management.Automation.PSCredential('t', $sec)).GetNetworkCredential().Password
+    } catch { return '' }
+}
+
+# Records a local check / uncheck so that it reaches Todoist even if we are offline now.
+function Add-TodoistChange($t, [bool]$done) {
+    if ([string]$t.ExternalId -notlike 'todoist:*') { return }
+    $id = ([string]$t.ExternalId).Substring(8)
+    $wasPending = $script:TodoistPendingClose -contains $id
+    $script:TodoistPendingClose = @($script:TodoistPendingClose | Where-Object { $_ -ne $id })
+    $script:TodoistPendingReopen = @($script:TodoistPendingReopen | Where-Object { $_ -ne $id })
+    if ($done) { $script:TodoistPendingClose += $id }
+    elseif (-not $wasPending -and -not $t.IsRecurring) { $script:TodoistPendingReopen += $id }
+    Save-Settings
+    Start-TodoistSync
+}
+
+# Applies the list of active Todoist tasks to the local list.
+function Merge-TodoistTasks($remote) {
+    $today = Get-TodayStr
+    $seen = @{}
+    $pending = @($script:TodoistPendingClose) + @($script:TodoistPendingReopen)
+    foreach ($r in @($remote)) {
+        if ($null -eq $r -or $null -eq $r.due) { continue }
+        $id = [string]$r.id
+        $seen[$id] = $true
+        if ($pending -contains $id -or $script:TodoistHidden -contains $id) { continue }
+        $raw = if ($r.due.datetime) { [string]$r.due.datetime } else { [string]$r.due.date }
+        $when = [datetime]::MinValue
+        if (-not [datetime]::TryParse($raw, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)) { continue }
+        if ($when.Kind -eq 'Utc') { $when = $when.ToLocalTime() }
+        $hasTime = $raw.Length -gt 10
+        $date = $when.ToString('yyyy-MM-dd')
+
+        $t = @($script:Tasks | Where-Object { $_.ExternalId -eq "todoist:$id" }) | Select-Object -First 1
+        if ($null -eq $t) {
+            $time = if ($hasTime) { $when.ToString('HH:mm') } else { '09:00' }
+            $t = New-ImportedTask "todoist:$id" ([string]$r.content) ([string]$r.description) $time 'Once' @() $date $hasTime 0
+            $script:Tasks = @($script:Tasks) + $t
+        } else {
+            $moved = $t.Date -ne $date -or ($hasTime -and $t.Time -ne $when.ToString('HH:mm'))
+            $t.Title = [string]$r.content
+            $t.Description = [string]$r.description
+            $t.Date = $date
+            if ($hasTime) { $t.Time = $when.ToString('HH:mm') }
+            # Still open in Todoist, with nothing of ours waiting to be sent: it was reopened there.
+            if ($t.Completed.ContainsKey($today) -and $date -le $today) { $t.Completed.Remove($today) }
+            if ($moved) { Reset-TaskNotificationState $t.Id }
+        }
+        $t | Add-Member -NotePropertyName IsRecurring -NotePropertyValue ([bool]$r.due.is_recurring) -Force
+    }
+    # Gone from Todoist (completed or deleted there). Ticked-today items stay for today's count.
+    $script:Tasks = @($script:Tasks | Where-Object {
+        if ([string]$_.ExternalId -notlike 'todoist:*') { return $true }
+        $id = ([string]$_.ExternalId).Substring(8)
+        return $seen.ContainsKey($id) -or $pending -contains $id -or $_.Completed.ContainsKey($today)
+    })
+}
+
+# Runs in a background job: sends the pending checks, then downloads the active tasks.
+$script:TodoistJobBody = {
+    param($base, $token, $close, $reopen)
+    $ErrorActionPreference = 'Stop'
+    $result = @{ Ok = $false; Closed = @(); Reopened = @(); Json = '[]'; Error = ''; Status = 0 }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $headers = @{ Authorization = "Bearer $token" }
+        foreach ($pair in @(@($close, 'close', 'Closed'), @($reopen, 'reopen', 'Reopened'))) {
+            foreach ($id in @($pair[0])) {
+                if (-not $id) { continue }
+                try {
+                    $null = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$base/tasks/$([Uri]::EscapeDataString($id))/$($pair[1])" -Headers $headers -TimeoutSec 20
+                    $result[$pair[2]] += $id
+                } catch {
+                    # A task that no longer exists has nothing left to update.
+                    if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) { $result[$pair[2]] += $id } else { throw }
+                }
+            }
+        }
+        $all = New-Object System.Collections.ArrayList
+        $cursor = $null
+        do {
+            $url = "$base/tasks?limit=200"
+            if ($cursor) { $url += '&cursor=' + [Uri]::EscapeDataString($cursor) }
+            $resp = Invoke-WebRequest -UseBasicParsing -Uri $url -Headers $headers -TimeoutSec 20
+            # PowerShell 5.1 guesses the wrong charset for Hebrew, so decode the bytes ourselves.
+            $page = [Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray()) | ConvertFrom-Json
+            foreach ($item in @($page.results)) { [void]$all.Add($item) }
+            $cursor = $page.next_cursor
+        } while ($cursor)
+        $result.Json = ConvertTo-Json -InputObject @($all) -Depth 6
+        $result.Ok = $true
+    } catch {
+        $result.Error = $_.Exception.Message
+        if ($_.Exception.Response) { $result.Status = [int]$_.Exception.Response.StatusCode }
+    }
+    return $result
+}
+
+function Start-TodoistSync([switch]$Manual) {
+    if (-not $script:TodoistToken) { return }
+    if ($Manual) { $script:TodoistManual = $true }
+    if ($null -ne $script:TodoistJob) { return }
+    $token = Unprotect-Token $script:TodoistToken
+    if (-not $token) { Write-Log 'Todoist: the saved token cannot be read'; return }
+    $script:TodoistLastSync = Get-Date
+    try {
+        $script:TodoistJob = Start-Job -ScriptBlock $script:TodoistJobBody -ArgumentList $script:TodoistBase, $token, $script:TodoistPendingClose, $script:TodoistPendingReopen
+    } catch { Write-Log ('Todoist: ' + $_.Exception.Message); return }
+    if ($null -eq $script:TodoistTimer) {
+        $script:TodoistTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:TodoistTimer.Interval = [TimeSpan]::FromSeconds(1)
+        $script:TodoistTimer.Add_Tick({ Complete-TodoistSync })
+    }
+    $script:TodoistTimer.Start()
+}
+
+function Complete-TodoistSync {
+    if ($null -eq $script:TodoistJob) { return }
+    if ($script:TodoistJob.State -ne 'Completed' -and $script:TodoistJob.State -ne 'Failed') { return }
+    # Never change the list under an open edit dialog.
+    if ($null -ne $script:DlgOverlay -and $script:DlgOverlay.Visibility -eq 'Visible') { return }
+    $job = $script:TodoistJob
+    $script:TodoistJob = $null
+    $script:TodoistTimer.Stop()
+    $res = $null
+    try { $res = @(Receive-Job -Job $job) | Select-Object -Last 1 } catch {}
+    try { Remove-Job -Job $job -Force } catch {}
+    $manual = $script:TodoistManual
+    $script:TodoistManual = $false
+    if (-not $script:TodoistToken) { return }
+    $message = 'הסנכרון עם Todoist הושלם.'
+    if ($null -ne $res) {
+        $script:TodoistPendingClose = @($script:TodoistPendingClose | Where-Object { @($res.Closed) -notcontains $_ })
+        $script:TodoistPendingReopen = @($script:TodoistPendingReopen | Where-Object { @($res.Reopened) -notcontains $_ })
+    }
+    if ($null -ne $res -and $res.Ok) {
+        try {
+            Merge-TodoistTasks (ConvertFrom-Json $res.Json)
+            Save-Tasks
+            Refresh-List
+        } catch { Write-Log ('Todoist merge: ' + $_.Exception.ToString()); $message = 'הסנכרון נכשל. הפרטים בקובץ error.log.' }
+    } else {
+        Write-Log ('Todoist: ' + $res.Error)
+        $message = if ($res.Status -eq 401 -or $res.Status -eq 403) { 'Todoist דחה את המפתח. בדקו אותו והתחברו מחדש.' }
+                   else { 'לא ניתן להתחבר ל-Todoist. בדקו את חיבור האינטרנט ואת הסינון.' }
+    }
+    Save-Settings
+    if ($manual) { [void](Show-MessageDialog $message 'Todoist') }
+}
+
+function Connect-Todoist {
+    $xaml = Resolve-ThemeXaml @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="חיבור ל-Todoist" Width="360" SizeToContent="Height" ResizeMode="NoResize" WindowStartupLocation="CenterScreen"
+        FlowDirection="RightToLeft" Background="@CARD@" Topmost="True">
+  <StackPanel Margin="18">
+    <TextBlock TextWrapping="Wrap" Foreground="@TEXT@" Text="הדביקו את מפתח ה-API האישי שלכם. ב-Todoist: הגדרות, אינטגרציות, מפתחים."/>
+    <PasswordBox x:Name="Token" Margin="0,12,0,0" Padding="6" FlowDirection="LeftToRight" Background="@INPUT@" Foreground="@TEXT@" BorderBrush="@BORDER@"/>
+    <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+      <Button x:Name="Ok" Content="חיבור" Padding="18,6" IsDefault="True"/>
+      <Button Content="ביטול" Padding="18,6" Margin="8,0,0,0" IsCancel="True"/>
+    </StackPanel>
+  </StackPanel>
+</Window>
+'@
+    $w = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $script:TodoistDialog = $w
+    $w.FindName('Ok').Add_Click({ $script:TodoistDialog.DialogResult = $true })
+    if ($w.ShowDialog()) {
+        $token = $w.FindName('Token').Password.Trim()
+        if ($token) {
+            $script:TodoistToken = Protect-Token $token
+            $script:TodoistPendingClose = @(); $script:TodoistPendingReopen = @()
+            Save-Settings
+            Update-TodoistButtons
+            Start-TodoistSync -Manual
+        }
+    }
+}
+
+function Disconnect-Todoist {
+    $script:TodoistToken = ''
+    $script:TodoistPendingClose = @(); $script:TodoistPendingReopen = @(); $script:TodoistHidden = @()
+    # The tasks stay, as ordinary local tasks.
+    foreach ($t in $script:Tasks) { if ([string]$t.ExternalId -like 'todoist:*') { $t.ExternalId = '' } }
+    Save-Tasks
+    Save-Settings
+    Update-TodoistButtons
+}
+
+function Update-TodoistButtons {
+    if ($null -eq $script:TodoistBtn) { return }
+    $on = [bool]$script:TodoistToken
+    $script:TodoistBtn.Content = if ($on) { 'סנכרון Todoist' } else { 'חיבור ל-Todoist' }
+    $script:TodoistOffBtn.Visibility = if ($on) { 'Visible' } else { 'Collapsed' }
+}
+
+function Initialize-Integrations {
+    $p = $script:SettingsPopup
+    $script:TodoistBtn = $p.FindName('TodoistBtn')
+    $script:TodoistOffBtn = $p.FindName('TodoistOffBtn')
+    $p.FindName('IcsImportBtn').Add_Click({
+        $script:SettingsPopup.IsOpen = $false
+        $dlg = New-Object Microsoft.Win32.OpenFileDialog
+        $dlg.Filter = 'קובצי יומן (*.ics)|*.ics'
+        if (-not $dlg.ShowDialog()) { return }
+        try {
+            $r = Import-IcsText ([IO.File]::ReadAllText($dlg.FileName, [Text.Encoding]::UTF8))
+            Save-Tasks
+            Refresh-List
+            [void](Show-MessageDialog "יובאו $($r.Added) משימות. דולגו $($r.Skipped) (כפולות, ישנות או חזרה שאינה נתמכת)." 'ייבוא מיומן')
+        } catch {
+            Write-Log ('ICS import: ' + $_.Exception.ToString())
+            [void](Show-MessageDialog 'לא ניתן לקרוא את הקובץ.' 'ייבוא מיומן')
+        }
+    })
+    $p.FindName('IcsExportBtn').Add_Click({
+        $script:SettingsPopup.IsOpen = $false
+        $dlg = New-Object Microsoft.Win32.SaveFileDialog
+        $dlg.Filter = 'קובץ יומן (*.ics)|*.ics'
+        $dlg.FileName = 'DailyTasks.ics'
+        if (-not $dlg.ShowDialog()) { return }
+        try { [IO.File]::WriteAllText($dlg.FileName, (Export-IcsText), (New-Object System.Text.UTF8Encoding($false))) }
+        catch { [void](Show-MessageDialog 'לא ניתן לשמור את הקובץ.' 'ייצוא ליומן') }
+    })
+    $script:TodoistBtn.Add_Click({
+        $script:SettingsPopup.IsOpen = $false
+        if ($script:TodoistToken) { Start-TodoistSync -Manual } else { Connect-Todoist }
+    })
+    $script:TodoistOffBtn.Add_Click({ $script:SettingsPopup.IsOpen = $false; Disconnect-Todoist })
+    Update-TodoistButtons
+    Start-TodoistSync
 }
 
 $script:MainXaml = @'
@@ -2831,6 +3244,15 @@ $script:MainXaml = @'
                   <Button x:Name="ThemeLightBtn" Content="בהיר" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}"/>
                   <Button x:Name="ThemeDarkBtn" Content="כהה" Padding="10,5" Style="{StaticResource FilterStyle}"/>
                 </StackPanel>
+                <TextBlock Text="יומן ושירותים" FontSize="11.5" Margin="0,12,0,4" HorizontalAlignment="Right" FontWeight="SemiBold" Foreground="@MUT@"/>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                  <Button x:Name="IcsImportBtn" Content="ייבוא מיומן" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}" ToolTip="ייבוא קובץ ICS"/>
+                  <Button x:Name="IcsExportBtn" Content="ייצוא ליומן" Padding="10,5" Style="{StaticResource FilterStyle}" ToolTip="שמירה כקובץ ICS"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
+                  <Button x:Name="TodoistBtn" Content="חיבור ל-Todoist" Padding="10,5" Style="{StaticResource FilterStyle}"/>
+                  <Button x:Name="TodoistOffBtn" Content="ניתוק" Padding="10,5" Margin="4,0,0,0" Style="{StaticResource FilterStyle}" Visibility="Collapsed"/>
+                </StackPanel>
                 <Border Height="1" Background="@BORDER@" Margin="0,14,0,10"/>
                 <TextBlock HorizontalAlignment="Right" FlowDirection="RightToLeft" FontSize="11" Foreground="@MUT@">
                   <Run Text="נוצר על ידי "/><Hyperlink x:Name="CreditSiteLink" Foreground="@ACCENT@" Cursor="Hand">לב טוב דיגיטל</Hyperlink>
@@ -3276,6 +3698,7 @@ function Init-App {
     $script:ThemeAutoBtn.Add_Click({ Set-ThemeMode 'auto' })
     $script:ThemeLightBtn.Add_Click({ Set-ThemeMode 'light' })
     $script:ThemeDarkBtn.Add_Click({ Set-ThemeMode 'dark' })
+    Initialize-Integrations
 
     # Credit footer: clicking the studio name opens the homepage.
     $creditLink = $script:SettingsPopup.FindName('CreditSiteLink')
