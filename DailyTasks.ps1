@@ -1516,6 +1516,7 @@ function Build-ToastWindow($data) {
             $rb.DataContext = [pscustomobject]@{ Id = $row.Id; Title = $row.Title }
             $rowPanel = New-Object System.Windows.Controls.StackPanel
             $rowPanel.Orientation = 'Horizontal'
+            $rowPanel.Width = 280   # fills the button, so the row starts at the right edge
             $checkTxt = New-Object System.Windows.Controls.TextBlock
             $checkTxt.Text = [string][char]0xEA3A   # empty circle
             $checkTxt.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe MDL2 Assets')
