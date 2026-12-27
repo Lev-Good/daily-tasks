@@ -85,6 +85,7 @@ END:VCALENDAR
         $closed = @{}
         while ($true) {
             $c = $l.GetContext(); $q = $c.Request
+            if ($q.Url.AbsolutePath -eq '/quit') { $c.Response.Close(); $l.Stop(); break }
             $code = 200; $body = ''
             if ($q.Headers['Authorization'] -ne 'Bearer good') { $code = 401 }
             elseif ($q.HttpMethod -eq 'POST') {
@@ -132,7 +133,8 @@ END:VCALENDAR
     Check 'ui: settings buttons exist' ($null -ne $script:TodoistBtn -and $script:TodoistBtn.Content -eq 'חיבור ל-Todoist' -or $script:TodoistBtn.Content -eq 'סנכרון Todoist')
     Disconnect-Todoist
     Check 'todoist: disconnect keeps tasks as local' ($script:Tasks.Count -eq 2 -and -not (Find 'todoist:t1') -and -not $script:TodoistToken)
-    Stop-Job $server -ErrorAction SilentlyContinue
+    # Stop-Job cannot interrupt a blocking GetContext, so ask the server to quit.
+    try { $null = Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:$port/quit" -TimeoutSec 5 } catch {}
 } catch {
     Write-Host "FAIL  test crashed: $($_.Exception.Message) $($_.ScriptStackTrace)"; $script:fails++
 }
