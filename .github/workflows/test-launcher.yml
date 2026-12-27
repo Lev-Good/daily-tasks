@@ -1,0 +1,84 @@
+name: Test launcher under Restricted policy
+
+on:
+  push:
+    branches: ['claude/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Everything runs in one step: once the machine policy is Restricted,
+      # later steps (which are .ps1 files themselves) could not start.
+      - name: Old launcher must fail, new launcher must open the window
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+          $sma = [System.Management.Automation.PSObject].Assembly.Location
+
+          function Build($source, $dir) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            Copy-Item DailyTasks.ps1, DailyTasks.ico -Destination $dir
+            & $csc /nologo /target:winexe /optimize+ /codepage:65001 /win32icon:DailyTasks.ico /win32manifest:app.manifest "/r:$sma" "/out:$dir\DailyTasks.exe" $source
+            if ($LASTEXITCODE -ne 0) { throw "build failed: $source" }
+          }
+
+          # Returns $true when the app reports a ready window.
+          function Start-App($dir) {
+            $p = Start-Process "$dir\DailyTasks.exe" -PassThru
+            $ready = $false
+            foreach ($i in 1..60) {
+              Start-Sleep -Seconds 1
+              if (Select-String -Path "$dir\error.log" -Pattern 'boot: window ready' -Quiet -ErrorAction SilentlyContinue) { $ready = $true; break }
+              if (Select-String -Path "$dir\launcher.log" -Pattern 'startup errors|without reporting' -Quiet -ErrorAction SilentlyContinue) { break }
+              if ($p.HasExited) { break }
+            }
+            Get-Content "$dir\launcher.log", "$dir\error.log" -Encoding UTF8 -ErrorAction SilentlyContinue | Out-Host
+            if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
+            return $ready
+          }
+
+          git show origin/main:Launcher.cs | Out-Null
+          cmd /c "git show origin/main:Launcher.cs > $env:RUNNER_TEMP\Launcher.old.cs"
+          Build "$env:RUNNER_TEMP\Launcher.old.cs" "$env:RUNNER_TEMP\old"
+          Build 'Launcher.cs' "$env:RUNNER_TEMP\new"
+
+          # Do not let the runner's own settings leak into the app.
+          Remove-Item Env:PSExecutionPolicyPreference -ErrorAction SilentlyContinue
+          $env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+          Set-ExecutionPolicy -Scope CurrentUser Undefined -Force -ErrorAction SilentlyContinue
+          Set-ExecutionPolicy -Scope LocalMachine Restricted -Force -ErrorAction SilentlyContinue
+          Get-ExecutionPolicy -List | Format-Table | Out-String | Write-Host
+
+          Write-Host '=== old launcher'
+          $old = Start-App "$env:RUNNER_TEMP\old"
+          Write-Host '=== new launcher'
+          $new = Start-App "$env:RUNNER_TEMP\new"
+
+          Write-Host "old window ready: $old ; new window ready: $new"
+          if ($old) { throw 'old launcher opened the window - the problem was not reproduced' }
+          if (-not $new) { throw 'new launcher did not open the window' }
+
+      - name: Build installer from the branch
+        shell: pwsh
+        run: |
+          $staging = Join-Path $env:RUNNER_TEMP 'payload'
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item DailyTasks.cmd, DailyTasks.ps1, DailyTasks.exe, DailyTasks.ico, diagnose.cmd, install.cmd, uninstall.cmd, uninstall.ps1, README.txt, setup.ps1, sound.wav, success.wav, Launcher.cs, app.manifest, DailyTasks-Setup/SFX.cs, DailyTasks-Setup/build_setup.ps1 -Destination $staging
+          Set-Location $staging
+          & .\build_setup.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DailyTasks-Setup-test
+          path: ${{ runner.temp }}/payload/DailyTasks-Setup.exe

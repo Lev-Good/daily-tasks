@@ -26,13 +26,13 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyProduct("משימות יומיות")]
 [assembly: System.Reflection.AssemblyCompany("Lev-Good")]
 [assembly: System.Reflection.AssemblyDescription("Daily tasks reminder app for Windows")]
-[assembly: System.Reflection.AssemblyVersion("1.4.12.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.12.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.4.12")]
+[assembly: System.Reflection.AssemblyVersion("1.4.13.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.13.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.4.13")]
 
 class Program
 {
-    const string Version = "1.4.12";
+    const string Version = "1.4.13";
     const string MutexName = @"Global\DailyTasksApp_Hebrew";
     const string ShowEventName = @"Global\DailyTasksApp_Show";
     const string AckEventName = @"Global\DailyTasksApp_ShowAck";
@@ -286,6 +286,7 @@ class Program
             runspace = RunspaceFactory.CreateRunspace();
             runspace.ApartmentState = ApartmentState.STA; // must be set before Open()
             runspace.Open();
+            AllowScriptsInThisProcess(runspace);
             using (PowerShell ps = PowerShell.Create())
             {
                 ps.Runspace = runspace;
@@ -327,6 +328,33 @@ class Program
         finally
         {
             try { if (runspace != null) runspace.Close(); } catch { }
+        }
+    }
+
+    // Windows clients default to the "Restricted" execution policy, which also
+    // applies to hosted runspaces and blocks DailyTasks.ps1. The Process scope
+    // lasts only as long as this process and changes nothing on the machine.
+    // A policy enforced by Group Policy still wins: in that case we only log it
+    // here, and the normal startup error tells the user why the app did not open.
+    static void AllowScriptsInThisProcess(Runspace runspace)
+    {
+        try
+        {
+            using (PowerShell ps = PowerShell.Create())
+            {
+                ps.Runspace = runspace;
+                ps.AddCommand("Set-ExecutionPolicy")
+                  .AddParameter("Scope", "Process")
+                  .AddParameter("ExecutionPolicy", "Bypass")
+                  .AddParameter("Force");
+                ps.Invoke();
+                foreach (ErrorRecord er in ps.Streams.Error)
+                    Log("execution policy: " + er.ToString());
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("execution policy: " + ex.GetType().Name + ": " + ex.Message);
         }
     }
 
