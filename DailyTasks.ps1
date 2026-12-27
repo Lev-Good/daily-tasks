@@ -3353,7 +3353,7 @@ $script:MainXaml = @'
         <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
                       HorizontalContentAlignment="Center" VerticalContentAlignment="Center">
           <Border x:Name="DlgCard" Background="@CARD@" CornerRadius="14" BorderBrush="@BORDER@" BorderThickness="1"
-                  MaxWidth="340" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="14">
+                  MinWidth="320" MaxWidth="340" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="14">
             <Grid>
               <StackPanel x:Name="DlgContent" Margin="18,16,18,16"/>
               <StackPanel x:Name="DlgMsgContent" Margin="18,16,18,16" Visibility="Collapsed" Background="@CARD@"/>
