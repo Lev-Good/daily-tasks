@@ -73,7 +73,6 @@ $script:MissedShown = $false
 $script:Tasks = @()
 $script:Snoozed = @{}
 $script:OpenToasts = @()
-$script:ToastHover = @{}
 $script:DlgOverlay = $null
 $script:DlgContent = $null
 $script:DlgMsgContent = $null
@@ -90,7 +89,7 @@ $script:InstallExitTimer = $null
 $script:UiErrorShown = $false
 $script:Tray = $null
 $script:App = $null
-$script:AppVersion = '1.5.0'
+$script:AppVersion = '1.5.1'
 $script:UpdateUrl = 'https://api.github.com/repos/Lev-Good/daily-tasks/releases/latest'
 $script:UpdateJob = $null
 $script:UpdateTimer = $null
@@ -283,6 +282,7 @@ function Load-Settings {
             foreach ($n in 'TodoistPendingClose', 'TodoistPendingReopen', 'TodoistHidden') {
                 if ($null -ne $s -and $s.$n) { Set-Variable -Scope Script -Name $n -Value @($s.$n | ForEach-Object { [string]$_ }) }
             }
+            if ($null -ne $s) { Import-Snoozed $s.Snoozed }
         } catch { Write-Log ('Load-Settings: ' + $_.Exception.Message) }
     }
     # Normalize loaded values against the available sound profiles.
@@ -293,9 +293,27 @@ function Load-Settings {
     if ($script:NotifyVolume -lt 0 -or $script:NotifyVolume -gt 100) { $script:NotifyVolume = 70 }
 }
 
+function Export-Snoozed {
+    foreach ($id in @($script:Snoozed.Keys)) {
+        $e = $script:Snoozed[$id]
+        [pscustomobject]@{ Id = [string]$id; Until = $e.Until.ToString('s'); Day = [string]$e.Day }
+    }
+}
+
+function Import-Snoozed($list) {
+    $script:Snoozed = @{}
+    foreach ($e in @($list)) {
+        if ($null -eq $e -or -not $e.Id) { continue }
+        try { $until = [datetime]::ParseExact([string]$e.Until, 's', [Globalization.CultureInfo]::InvariantCulture) } catch { continue }
+        # A snooze that ran out more than a day ago is stale news.
+        if ($until -lt (Get-Date).AddHours(-24)) { continue }
+        $script:Snoozed[[string]$e.Id] = [pscustomobject]@{ Until = $until; Day = [string]$e.Day }
+    }
+}
+
 function Save-Settings {
     try {
-        $s = [pscustomobject]@{ Sound = [bool]$script:SoundEnabled; NotifySound = [string]$script:NotifySound; NotifyVolume = [int]$script:NotifyVolume; StartMinimized = [bool]$script:StartMinimized; ShowToastsFullscreen = [bool]$script:ShowToastsFullscreen; Theme = [string]$script:ThemeMode; SampleAdded = [bool]$script:SampleAdded; TodoistToken = [string]$script:TodoistToken; TodoistPendingClose = @($script:TodoistPendingClose); TodoistPendingReopen = @($script:TodoistPendingReopen); TodoistHidden = @($script:TodoistHidden) }
+        $s = [pscustomobject]@{ Sound = [bool]$script:SoundEnabled; NotifySound = [string]$script:NotifySound; NotifyVolume = [int]$script:NotifyVolume; StartMinimized = [bool]$script:StartMinimized; ShowToastsFullscreen = [bool]$script:ShowToastsFullscreen; Theme = [string]$script:ThemeMode; SampleAdded = [bool]$script:SampleAdded; TodoistToken = [string]$script:TodoistToken; TodoistPendingClose = @($script:TodoistPendingClose); TodoistPendingReopen = @($script:TodoistPendingReopen); TodoistHidden = @($script:TodoistHidden); Snoozed = @(Export-Snoozed) }
         $json = $s | ConvertTo-Json
         $tmp = $script:SettingsFile + '.tmp'
         [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
@@ -1405,192 +1423,162 @@ function Build-ToastWindow($data) {
     $win.SizeToContent = 'WidthAndHeight'
     $win.FlowDirection = 'RightToLeft'
 
+    $theme = $script:ThemeTokens
     $wrap = New-Object System.Windows.Controls.Border
-    $wrap.CornerRadius = New-Object System.Windows.CornerRadius(14)
-    $wrap.Margin = New-Object System.Windows.Thickness(0)
+    $wrap.CornerRadius = New-Object System.Windows.CornerRadius(16)
     $wrap.BorderThickness = New-Object System.Windows.Thickness(1)
-    $wrap.BorderBrush = Get-Brush '#E5E7EB'
-    $wrap.Background = Get-Brush '#FFFFFF'
-    $wrap.MaxWidth = 370
-    $wrap.Padding = New-Object System.Windows.Thickness(18, 14, 18, 14)
+    $wrap.BorderBrush = Get-Brush $theme['BORDER']
+    $wrap.Background = Get-Brush $theme['CARD']
+    $wrap.Width = 340
+    $wrap.Padding = New-Object System.Windows.Thickness(16, 14, 16, 14)
     $shad = New-Object System.Windows.Media.Effects.DropShadowEffect
     # A soft, tight shadow: a large blur bleeds into the rounded corners and
     # looks like gray wedges outside the card.
     $shad.BlurRadius = 6
     $shad.ShadowDepth = 3
     $shad.Direction = 90
-    $shad.Opacity = 0.12
+    $shad.Opacity = 0.14
     $shad.Color = [System.Windows.Media.Colors]::Black
     $wrap.Effect = $shad
 
     $main = New-Object System.Windows.Controls.StackPanel
-    # Emoji markers (bell, per-row checkmarks) stay invisible until the pointer
-    # hovers the toast, then fade in so the message stays clean by default.
-    $hoverEls = New-Object System.Collections.ArrayList
 
     $top = New-Object System.Windows.Controls.DockPanel
-    $icon = New-Object System.Windows.Controls.TextBlock
-    $icon.Text = '🔔'
-    $icon.FontSize = 18
-    $icon.Margin = New-Object System.Windows.Thickness(0, 0, 0, 0)
-    $icon.VerticalAlignment = 'Center'
-    $icon.Opacity = 0
-    $null = $hoverEls.Add($icon)
-    [System.Windows.Controls.DockPanel]::SetDock($icon, 'Right')
-    $top.Children.Add($icon) > $null
+    $badge = New-Object System.Windows.Controls.Border
+    $badge.Width = 34
+    $badge.Height = 34
+    $badge.CornerRadius = New-Object System.Windows.CornerRadius(10)
+    $badge.Background = Get-Brush $theme['TINT']
+    $badge.VerticalAlignment = 'Top'
+    $badge.Margin = New-Object System.Windows.Thickness(0, 0, 10, 0)
+    $bell = New-Object System.Windows.Controls.TextBlock
+    $bell.Text = [string][char]0xEA8F
+    $bell.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe MDL2 Assets')
+    $bell.FontSize = 16
+    $bell.Foreground = Get-Brush $theme['ACCENT']
+    $bell.HorizontalAlignment = 'Center'
+    $bell.VerticalAlignment = 'Center'
+    $badge.Child = $bell
+    # In a right-to-left panel "Left" is the visual right side.
+    [System.Windows.Controls.DockPanel]::SetDock($badge, 'Left')
+    $top.Children.Add($badge) > $null
 
     $closeBtn = New-Object System.Windows.Controls.Button
-    $closeBtn.Content = '✕'
-    $closeBtn.FontSize = 13
-    $closeBtn.Width = 26
-    $closeBtn.Height = 26
-    $closeBtn.Margin = New-Object System.Windows.Thickness(6, 0, 10, 0)
+    $closeBtn.Content = [string][char]0xE711
+    $closeBtn.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe MDL2 Assets')
+    $closeBtn.FontSize = 11
+    $closeBtn.Width = 28
+    $closeBtn.Height = 28
+    $closeBtn.VerticalAlignment = 'Top'
     $closeBtn.Style = $script:IconBtnStyle
     $closeBtn.Tag = 'ToastClose'
     # Resolve the window from the sender at click time (via $this) instead of
     # capturing the function-local $win: PowerShell delegate closures over
-    # function locals are unreliable and the close silently no-ops. Every other
-    # toast handler uses this same $this/GetWindow pattern.
+    # function locals are unreliable and the close silently no-ops.
     $closeBtn.Add_Click({ $w = [System.Windows.Window]::GetWindow($this); if ($null -ne $w) { Close-Toast $w } })
-    # NOTE: the toast is closed ONLY by the ✕ button (and by the action buttons).
-    # A v1.4.8 "safety net" that dismissed the toast on any unhandled
-    # MouseLeftButtonDown on the card was removed in v1.4.12: it made a stray
-    # click on the empty part of the card throw away a reminder the user still
-    # needed, and the ✕ handler above is the anchored, reliable close path.
-    [System.Windows.Controls.DockPanel]::SetDock($closeBtn, 'Left')
+    # The toast is closed ONLY by this button and the action buttons, so a stray
+    # click on the card never throws away a reminder the user still needs.
+    [System.Windows.Controls.DockPanel]::SetDock($closeBtn, 'Right')
     $top.Children.Add($closeBtn) > $null
 
+    $titles = New-Object System.Windows.Controls.StackPanel
+    $titles.VerticalAlignment = 'Center'
     $head = New-Object System.Windows.Controls.TextBlock
     $head.Text = $data.Header
-    $head.FontSize = 15
+    $head.FontSize = 16
     $head.FontWeight = 'Bold'
-    $head.Foreground = Get-Brush '#111827'
-    $head.VerticalAlignment = 'Center'
-    $head.TextTrimming = 'CharacterEllipsis'
-    $top.Children.Add($head) > $null
-    $main.Children.Add($top) > $null
-
+    $head.Foreground = Get-Brush $theme['TEXT']
+    $head.TextWrapping = 'Wrap'
+    $titles.Children.Add($head) > $null
     if ($data.Display) {
         $disp = New-Object System.Windows.Controls.TextBlock
         $disp.Text = $data.Display
         $disp.FontSize = 12.5
-        $disp.Foreground = Get-Brush '#6B7280'
-        $disp.Margin = New-Object System.Windows.Thickness(0, 3, 0, 6)
-        $disp.TextTrimming = 'CharacterEllipsis'
-        $main.Children.Add($disp) > $null
+        $disp.Foreground = Get-Brush $theme['MUT']
+        $disp.TextWrapping = 'Wrap'
+        $titles.Children.Add($disp) > $null
     }
+    $top.Children.Add($titles) > $null
+    $main.Children.Add($top) > $null
 
-    $rowsPanel = New-Object System.Windows.Controls.StackPanel
-    foreach ($row in $data.Rows) {
-        $rb = New-Object System.Windows.Controls.Button
-        $rb.Tag = 'ToastRowDone'
-        $rb.HorizontalAlignment = 'Stretch'
-        $rb.HorizontalContentAlignment = 'Stretch'
-        $rb.Background = Get-Brush '#F3F4F6'
-        $rb.Foreground = Get-Brush '#111827'
-        $rb.BorderThickness = New-Object System.Windows.Thickness(0)
-        $rb.Padding = New-Object System.Windows.Thickness(10, 7, 10, 7)
-        $rb.Margin = New-Object System.Windows.Thickness(0, 3, 0, 3)
-        $rb.Cursor = 'Hand'
-        $rb.DataContext = [pscustomobject]@{ Id = $row.Id; Title = $row.Title }
-        $rowPanel = New-Object System.Windows.Controls.StackPanel
-        $rowPanel.Orientation = 'Horizontal'
-        $checkTxt = New-Object System.Windows.Controls.TextBlock
-        $checkTxt.Text = '☐'
-        $checkTxt.FontSize = 13
-        $checkTxt.Margin = New-Object System.Windows.Thickness(0, 0, 6, 0)
-        $checkTxt.VerticalAlignment = 'Center'
-        $checkTxt.Opacity = 0
-        $null = $hoverEls.Add($checkTxt)
-        $rowPanel.Children.Add($checkTxt) > $null
-        $txt = New-Object System.Windows.Controls.TextBlock
-        $txt.Text = $row.Title
-        $txt.FontSize = 13
-        $txt.FontWeight = 'SemiBold'
-        $txt.TextTrimming = 'CharacterEllipsis'
-        $txt.VerticalAlignment = 'Center'
-        $rowPanel.Children.Add($txt) > $null
-        $rb.Content = $rowPanel
-        $rb.Add_Click({ Handle-RowDone $this })
-        $rowsPanel.Children.Add($rb) > $null
-    }
     if ($data.Rows.Count -gt 0) {
-        $sep = New-Object System.Windows.Controls.Border
-        $sep.Height = 1
-        $sep.Background = Get-Brush '#E5E7EB'
-        $sep.Margin = New-Object System.Windows.Thickness(0, 8, 0, 6)
-        $main.Children.Add($sep) > $null
+        $rowsPanel = New-Object System.Windows.Controls.StackPanel
+        $rowsPanel.Margin = New-Object System.Windows.Thickness(0, 10, 0, 0)
+        foreach ($row in $data.Rows) {
+            $rb = New-Object System.Windows.Controls.Button
+            $rb.Tag = 'ToastRowDone'
+            $rb.Style = $script:SecondaryBtnStyle
+            $rb.HorizontalContentAlignment = 'Left'
+            $rb.Padding = New-Object System.Windows.Thickness(10, 7, 10, 7)
+            $rb.Margin = New-Object System.Windows.Thickness(0, 3, 0, 3)
+            $rb.Cursor = 'Hand'
+            $rb.ToolTip = 'סימון כבוצע'
+            $rb.DataContext = [pscustomobject]@{ Id = $row.Id; Title = $row.Title }
+            $rowPanel = New-Object System.Windows.Controls.StackPanel
+            $rowPanel.Orientation = 'Horizontal'
+            $rowPanel.Width = 280   # fills the button, so the row starts at the right edge
+            $checkTxt = New-Object System.Windows.Controls.TextBlock
+            $checkTxt.Text = [string][char]0xEA3A   # empty circle
+            $checkTxt.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe MDL2 Assets')
+            $checkTxt.FontSize = 15
+            $checkTxt.Margin = New-Object System.Windows.Thickness(0, 0, 8, 0)
+            $checkTxt.VerticalAlignment = 'Center'
+            $rowPanel.Children.Add($checkTxt) > $null
+            $txt = New-Object System.Windows.Controls.TextBlock
+            $txt.Text = $row.Title
+            $txt.FontSize = 13.5
+            $txt.FontWeight = 'SemiBold'
+            $txt.MaxWidth = 250
+            $txt.TextTrimming = 'CharacterEllipsis'
+            $txt.VerticalAlignment = 'Center'
+            $rowPanel.Children.Add($txt) > $null
+            $rb.Content = $rowPanel
+            $rb.Add_Click({ Handle-RowDone $this })
+            $rowsPanel.Children.Add($rb) > $null
+        }
         $main.Children.Add($rowsPanel) > $null
     }
 
-    $foot = New-Object System.Windows.Controls.StackPanel
-    $foot.Orientation = 'Horizontal'
-    $foot.Margin = New-Object System.Windows.Thickness(0, 10, 0, 0)
-
-    if (-not $data.Multi) {
-        $okBtn = New-Object System.Windows.Controls.Button
-        $okBtn.Content = 'בוצע ✓'
-        $okBtn.FontSize = 12.5
-        $okBtn.FontWeight = 'Bold'
-        $okBtn.Padding = New-Object System.Windows.Thickness(12, 5, 12, 5)
-        $okBtn.Margin = New-Object System.Windows.Thickness(0, 0, 8, 0)
-        $okBtn.Cursor = 'Hand'
-        $okBtn.Style = $script:PrimaryBtnStyle
-        $okBtn.Tag = 'ToastOk'
-        $okBtn.Add_Click({ $w = [System.Windows.Window]::GetWindow($this); Complete-AllFromToast $w })
-        $foot.Children.Add($okBtn) > $null
+    $foot = New-Object System.Windows.Controls.Grid
+    $foot.Margin = New-Object System.Windows.Thickness(0, 12, 0, 0)
+    foreach ($w in 3, 2, 2) {
+        $col = New-Object System.Windows.Controls.ColumnDefinition
+        $col.Width = New-Object System.Windows.GridLength($w, [System.Windows.GridUnitType]::Star)
+        $foot.ColumnDefinitions.Add($col) > $null
     }
 
-    if ($data.Multi) {
-        $allBtn = New-Object System.Windows.Controls.Button
-        $allBtn.Content = 'השלם הכל ✓'
-        $allBtn.FontSize = 12.5
-        $allBtn.FontWeight = 'Bold'
-        $allBtn.Padding = New-Object System.Windows.Thickness(12, 5, 12, 5)
-        $allBtn.Margin = New-Object System.Windows.Thickness(0, 0, 8, 0)
-        $allBtn.Cursor = 'Hand'
-        $allBtn.Style = $script:PrimaryBtnStyle
-        $allBtn.Tag = 'ToastDoneAll'
-        $allBtn.Add_Click({ $w = [System.Windows.Window]::GetWindow($this); Complete-AllFromToast $w })
-        $foot.Children.Add($allBtn) > $null
-    }
+    $okBtn = New-Object System.Windows.Controls.Button
+    $okBtn.Content = if ($data.Multi) { 'השלם הכל' } else { 'בוצע' }
+    $okBtn.FontWeight = 'Bold'
+    $okBtn.Style = $script:PrimaryBtnStyle
+    $okBtn.Tag = if ($data.Multi) { 'ToastDoneAll' } else { 'ToastOk' }
+    $okBtn.Add_Click({ $w = [System.Windows.Window]::GetWindow($this); Complete-AllFromToast $w })
 
     $sn5 = New-Object System.Windows.Controls.Button
-    $sn5.Content = 'דחה 5 דקות'
-    $sn5.FontSize = 12.5
-    $sn5.Padding = New-Object System.Windows.Thickness(12, 5, 12, 5)
-    $sn5.Margin = New-Object System.Windows.Thickness(0, 0, 8, 0)
-    $sn5.Cursor = 'Hand'
+    $sn5.Content = 'דחה 5 דק׳'
     $sn5.Style = $script:SecondaryBtnStyle
     $sn5.Add_Click({ $w = [System.Windows.Window]::GetWindow($this); Snooze-Toast $w 5 })
-    $foot.Children.Add($sn5) > $null
 
     $sn30 = New-Object System.Windows.Controls.Button
-    $sn30.Content = 'דחה 30 דקות'
-    $sn30.FontSize = 12.5
-    $sn30.Padding = New-Object System.Windows.Thickness(12, 5, 12, 5)
-    $sn30.Cursor = 'Hand'
+    $sn30.Content = 'דחה 30 דק׳'
     $sn30.Style = $script:SecondaryBtnStyle
     $sn30.Add_Click({ $w = [System.Windows.Window]::GetWindow($this); Snooze-Toast $w 30 })
-    $foot.Children.Add($sn30) > $null
+
+    $i = 0
+    foreach ($b in $okBtn, $sn5, $sn30) {
+        $b.FontSize = 12.5
+        $b.Height = 36
+        $b.Padding = New-Object System.Windows.Thickness(6, 0, 6, 0)
+        $b.Cursor = 'Hand'
+        if ($i -gt 0) { $b.Margin = New-Object System.Windows.Thickness(8, 0, 0, 0) }
+        [System.Windows.Controls.Grid]::SetColumn($b, $i)
+        $foot.Children.Add($b) > $null
+        $i++
+    }
 
     $main.Children.Add($foot) > $null
     $wrap.Child = $main
     $win.Content = $wrap
-
-    $script:ToastHover[$wrap] = $hoverEls
-    $wrap.Add_MouseEnter({
-        foreach ($el in $script:ToastHover[$this]) {
-            $el.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
-            $el.Opacity = 1
-        }
-    })
-    $wrap.Add_MouseLeave({
-        foreach ($el in $script:ToastHover[$this]) {
-            $el.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
-            $el.Opacity = 0
-        }
-    })
 
     $anim = New-Object System.Windows.Media.TranslateTransform(0, 30)
     $wrap.RenderTransform = $anim
@@ -1665,7 +1653,6 @@ function Close-Toast($win) {
 
 function Handle-ToastClosed($win) {
     $script:OpenToasts = @($script:OpenToasts | Where-Object { $_ -ne $win })
-    if ($null -ne $win.Content) { $script:ToastHover.Remove($win.Content) }
     Reposition-Toasts
 }
 
@@ -1682,6 +1669,7 @@ function Snooze-Toast($win, [int]$minutes) {
             $script:NotifiedIds[$today] = @($script:NotifiedIds[$today] | Where-Object { $_ -ne $id })
         }
     }
+    Save-Settings
     Close-Toast $win
 }
 
@@ -1718,11 +1706,12 @@ function Show-Notifications([object[]]$taskList, [string]$day = '') {
     foreach ($t in $taskList) {
         $ids += $t.Id
         $shouldSound = $script:SoundEnabled
-        # A carried-over reminder must not swallow today's own occurrence.
-        if ($day -ne $today) { continue }
-        if (-not $script:NotifiedIds.ContainsKey($today)) { $script:NotifiedIds[$today] = @() }
-        if ($script:NotifiedIds[$today] -notcontains $t.Id) {
-            $script:NotifiedIds[$today] = @($script:NotifiedIds[$today]) + $t.Id
+        # A carried-over reminder must not swallow today's own occurrence. An early
+        # reminder for tomorrow is marked under tomorrow, so it will not repeat.
+        if ([string]::CompareOrdinal($day, $today) -lt 0) { continue }
+        if (-not $script:NotifiedIds.ContainsKey($day)) { $script:NotifiedIds[$day] = @() }
+        if ($script:NotifiedIds[$day] -notcontains $t.Id) {
+            $script:NotifiedIds[$day] = @($script:NotifiedIds[$day]) + $t.Id
         }
     }
     if ($taskList.Count -eq 1) {
@@ -1772,11 +1761,8 @@ function Handle-RowDone($rb) {
         Mark-TaskDone $t.Id $true -Silent -day $data.Day
         $rb.IsEnabled = $false
         $rb.Opacity = 0.55
-        $txt = $rb.Content
-        if ($txt -is [System.Windows.Controls.TextBlock]) {
-            $txt.Text = '✓ ' + $row.Title
-            $txt.Foreground = Get-Brush '#10B981'
-        }
+        $rb.Content.Children[0].Text = [string][char]0xE930   # ticked circle
+        foreach ($el in $rb.Content.Children) { $el.Foreground = Get-Brush '#10B981' }
         $data.DoneCount++
         $todayTasks = @($script:Tasks | Where-Object { Test-TodayTask $_ })
         $remaining = @($todayTasks | Where-Object { -not $_.Completed.ContainsKey((Get-TodayStr)) })
@@ -1831,6 +1817,7 @@ function On-Tick {
             if (-not $carried.ContainsKey($day)) { $carried[$day] = @() }
             $carried[$day] = @($carried[$day]) + $t
         }
+        if ($expired.Count -gt 0) { Save-Settings }
         foreach ($day in @($carried.Keys)) { Show-Notifications $carried[$day] $day }
         $due = @()
         $nowDow = [int]$now.DayOfWeek
@@ -1855,10 +1842,29 @@ function On-Tick {
         if ($due.Count -gt 0) {
             Show-Notifications $due
         }
+        Show-EarlyReminders $now
         if (($now - $script:TodoistLastSync).TotalMinutes -ge 15) { Start-TodoistSync }
         # Keep the "בעוד X דקות" counters fresh without losing the scroll position.
         if ($script:Window.IsVisible) { Refresh-List }
     } catch { Write-Log ('On-Tick: ' + $_.Exception.ToString()) }
+}
+
+# "10 minutes before" a task at 00:05 falls on the previous day.
+function Show-EarlyReminders([datetime]$now) {
+    $next = $now.Date.AddDays(1)
+    $day = $next.ToString('yyyy-MM-dd')
+    $due = @()
+    foreach ($t in $script:Tasks) {
+        if (-not $t.Notify -or $t.RemindBefore -le 0) { continue }
+        if ($t.Repeat -eq 'Once') { if ($t.Date -ne $day) { continue } }
+        elseif ($t.Repeat -eq 'Weekly') { if ($t.Days -notcontains [int]$next.DayOfWeek) { continue } }
+        if ($t.Completed.ContainsKey($day) -or $script:Snoozed.ContainsKey($t.Id)) { continue }
+        if ($script:NotifiedIds.ContainsKey($day) -and $script:NotifiedIds[$day] -contains $t.Id) { continue }
+        $ts = Get-TimeSpanSafe $t.Time
+        if ($null -eq $ts) { continue }
+        if ($now -ge $next.Add($ts).AddMinutes(-$t.RemindBefore)) { $due += $t }
+    }
+    if ($due.Count -gt 0) { Show-Notifications $due $day }
 }
 
 function Initialize-Notified {
@@ -1874,6 +1880,8 @@ function Initialize-Notified {
         if (-not $isToday) { continue }
         if (-not $t.Notify) { continue }
         if ($t.Completed.ContainsKey($today)) { continue }
+        # Still snoozed from before the restart: On-Tick brings it back, not the missed toast.
+        if ($script:Snoozed.ContainsKey($t.Id) -and $script:Snoozed[$t.Id].Day -eq $today) { continue }
         $ts = Get-TimeSpanSafe $t.Time
         if ($null -eq $ts) { continue }
         $target = (Get-Date).Date.Add($ts)
@@ -1897,7 +1905,11 @@ function Reset-TaskNotificationState([string]$id) {
         if ($script:NotifiedIds.ContainsKey($today)) {
             $script:NotifiedIds[$today] = @($script:NotifiedIds[$today] | Where-Object { $_ -ne $id })
         }
-        if ($script:Snoozed.ContainsKey($id)) { $script:Snoozed.Remove($id) }
+        if ($script:Snoozed.ContainsKey($id)) { $script:Snoozed.Remove($id); Save-Settings }
+        $next = (Get-Date).AddDays(1).ToString('yyyy-MM-dd')
+        if ($script:NotifiedIds.ContainsKey($next)) {
+            $script:NotifiedIds[$next] = @($script:NotifiedIds[$next] | Where-Object { $_ -ne $id })
+        }
     } catch { Write-Log ('Reset-TaskNotificationState: ' + $_.Exception.Message) }
 }
 

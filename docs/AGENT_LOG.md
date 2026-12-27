@@ -1,5 +1,15 @@
 # Agent Log
 
+## 2026-12-27 — v1.5.1: reminders and notification window
+
+### Done
+- Snoozes persist in settings.json (dropped a day after expiry); early reminders cross midnight; notification window restyled; tick shown on rows completed from a multi-task notification.
+
+### Tests
+- CI on Windows: `tools/tests` including `reminders` (fake clock). A real app restart was not exercised.
+
+---
+
 ## 2026-12-27 — v1.5.0: redesign, calendar files, Todoist
 
 ### Done
