@@ -53,7 +53,7 @@ try {
     }
     $row = @(FindRows (LastToast))[0]
     Handle-RowDone $row
-    Check 'toast row: task is marked done' ($script:Tasks[0].Completed.Count -eq 1)
+    Check 'toast row: task is marked done' ((Find-TaskById $row.DataContext.Id).Completed.Count -eq 1)
     Check 'toast row: tick is shown' ([int][char]$row.Content.Children[0].Text -eq 0xE930)
     CloseAll
 } catch {
