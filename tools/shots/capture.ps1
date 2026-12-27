@@ -35,9 +35,17 @@ Step 'settings' {
     $script:SettingsPopup.IsOpen = $false
 }
 Step 'dialog' {
-    Show-TaskDialog $null; Pump 900
-    Shot $win 'dialog'
-    Close-DialogOverlay; Pump 300
+    # Show-TaskDialog blocks in a nested frame, so the shot is taken from a timer.
+    $script:dlgTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:dlgTimer.Interval = [TimeSpan]::FromMilliseconds(900)
+    $script:dlgTimer.Add_Tick({
+        $script:dlgTimer.Stop()
+        Shot $script:Window 'dialog'
+        Close-DialogOverlay
+    })
+    $script:dlgTimer.Start()
+    Show-TaskDialog $null
+    Pump 300
 }
 Step 'toast' {
     Show-Notifications @($script:Tasks | Select-Object -First 3); Pump 1200
