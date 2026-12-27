@@ -38,3 +38,8 @@ jobs:
         run: |
           ./tools/tests/run.ps1 -Body design
           exit $LASTEXITCODE
+      - name: Reminders
+        shell: powershell
+        run: |
+          ./tools/tests/run.ps1 -Body reminders
+          exit $LASTEXITCODE
