@@ -39,8 +39,8 @@ jobs:
             $ready = $false
             foreach ($i in 1..60) {
               Start-Sleep -Seconds 1
-              if (Select-String -Path "$dir\error.log" -Pattern 'boot: window ready' -Quiet -ErrorAction SilentlyContinue) { $ready = $true; break }
-              if (Select-String -Path "$dir\launcher.log" -Pattern 'startup errors|without reporting' -Quiet -ErrorAction SilentlyContinue) { break }
+              if ((Test-Path "$dir\error.log") -and (Select-String -Path "$dir\error.log" -Pattern 'boot: window ready' -Quiet)) { $ready = $true; break }
+              if ((Test-Path "$dir\launcher.log") -and (Select-String -Path "$dir\launcher.log" -Pattern 'startup errors|without reporting' -Quiet)) { break }
               if ($p.HasExited) { break }
             }
             Get-Content "$dir\launcher.log", "$dir\error.log" -Encoding UTF8 -ErrorAction SilentlyContinue | Out-Host
