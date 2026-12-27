@@ -48,8 +48,8 @@ jobs:
             return $ready
           }
 
-          git show origin/main:Launcher.cs | Out-Null
-          cmd /c "git show origin/main:Launcher.cs > $env:RUNNER_TEMP\Launcher.old.cs"
+          git show v1.4.12:Launcher.cs | Out-Null
+          cmd /c "git show v1.4.12:Launcher.cs > $env:RUNNER_TEMP\Launcher.old.cs"
           Build "$env:RUNNER_TEMP\Launcher.old.cs" "$env:RUNNER_TEMP\old"
           Build 'Launcher.cs' "$env:RUNNER_TEMP\new"
 

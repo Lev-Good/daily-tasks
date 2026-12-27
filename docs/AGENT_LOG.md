@@ -1,5 +1,17 @@
 # Agent Log
 
+## 2026-12-27 — v1.4.13: startup under Restricted policy, snooze across midnight, dark mode
+
+### Done
+- `Launcher.cs`: sets the Process-scope execution policy before running the script (user reports: "running scripts is disabled on this system").
+- `DailyTasks.ps1`: snoozed reminders remember the day they belong to; dark-mode ComboBox/DatePicker/time colors; `25%` direction; duplicate label.
+
+### Tests
+- CI on Windows: old launcher fails and new one opens under `Restricted`; snooze test fails 4 checks on v1.4.12 and passes on this code.
+- Not tested: antivirus, content filtering, Group Policy.
+
+---
+
 ## 2026-09-16 — v1.4.12: two UI bugs from the reminder toast and the edit dialog
 
 ### Goal
