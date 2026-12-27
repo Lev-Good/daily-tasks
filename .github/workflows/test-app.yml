@@ -33,3 +33,8 @@ jobs:
         run: |
           ./tools/tests/run.ps1 -Body integrations
           exit $LASTEXITCODE
+      - name: Redesigned screens
+        shell: powershell
+        run: |
+          ./tools/tests/run.ps1 -Body design
+          exit $LASTEXITCODE

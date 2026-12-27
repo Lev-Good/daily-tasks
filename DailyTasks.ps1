@@ -149,7 +149,7 @@ function Apply-Theme {
             'TINT' = '#2A2F42'; 'HERO1' = '#1E2330'; 'HERO2' = '#191D27'; 'TRACK' = '#333A49'
             'PILL' = '#262B37'; 'GHOST' = '#363C4C'; 'HOVER' = '#2B303D'; 'HOVER2' = '#363C4B'
             'THUMB' = '#3A404E'; 'THUMBH' = '#5A6274'; 'THUMBD' = '#6E7687'; 'INPUT' = '#15171E'
-            'ACCENT' = '#818CF8'
+            'ACCENT' = '#818CF8'; 'LATE' = '#FF8A8A'
         }
     } else {
         $script:ThemeTokens = @{
@@ -158,7 +158,7 @@ function Apply-Theme {
             'TINT' = '#EEF2FF'; 'HERO1' = '#FAF9FF'; 'HERO2' = '#F2F3FA'; 'TRACK' = '#E6E7F2'
             'PILL' = '#F0F1F5'; 'GHOST' = '#C9CCD6'; 'HOVER' = '#F3F4F6'; 'HOVER2' = '#E5E7EB'
             'THUMB' = '#C9CDD4'; 'THUMBH' = '#9CA3AF'; 'THUMBD' = '#6B7280'; 'INPUT' = '#FFFFFF'
-            'ACCENT' = '#4F46E5'
+            'ACCENT' = '#4F46E5'; 'LATE' = '#C62F2F'
         }
     }
     $script:SurfaceCard = $script:ThemeTokens['CARD']
@@ -586,8 +586,9 @@ function New-TaskView($t, $today, [bool]$isToday) {
         default { $repeatLabel = $t.Repeat }
     }
     $isDone = $t.Completed.ContainsKey($today)
+    $isLate = $false
     if ($isDone) {
-        $timeBrush = '#10B981'; $timeLeft = 'הושלם היום'; $timeLeftBrush = '#10B981'
+        $timeBrush = $script:ThemeTokens['MUT']; $timeLeft = 'הושלם היום'; $timeLeftBrush = '#10B981'
     } elseif ($isToday) {
         $ts = Get-TimeSpanSafe $t.Time
         if ($null -eq $ts) {
@@ -597,14 +598,15 @@ function New-TaskView($t, $today, [bool]$isToday) {
             $diff = $tgt - (Get-Date)
             if ($diff.TotalSeconds -gt 0 -and $diff.TotalHours -ge 1) {
                 $timeLeft = 'בעוד ' + [math]::Ceiling($diff.TotalHours) + ' שעות'
-                $timeBrush = $script:ThemeTokens['TEXT2']; $timeLeftBrush = $script:ThemeTokens['MUT']
+                $timeBrush = $script:ThemeTokens['TEXT']; $timeLeftBrush = $script:ThemeTokens['MUT']
             } elseif ($diff.TotalSeconds -gt 0) {
                 $min = [math]::Max(1, [int][math]::Ceiling($diff.TotalMinutes))
                 $timeLeft = 'בעוד ' + $min + ' דקות'
-                $timeBrush = $script:ThemeTokens['TEXT2']; $timeLeftBrush = $script:ThemeTokens['MUT']
+                $timeBrush = $script:ThemeTokens['TEXT']; $timeLeftBrush = $script:ThemeTokens['MUT']
             } else {
                 $timeLeft = 'הגיע הזמן / באיחור'
-                $timeBrush = '#EF4444'; $timeLeftBrush = '#EF4444'
+                $timeBrush = $script:ThemeTokens['LATE']; $timeLeftBrush = $script:ThemeTokens['LATE']
+                $isLate = $true
             }
         }
     } else {
@@ -624,11 +626,30 @@ function New-TaskView($t, $today, [bool]$isToday) {
         BellVisibility = if ($t.Notify) { 'Visible' } else { 'Collapsed' }
         DescVisibility = if ($t.Description) { 'Visible' } else { 'Collapsed' }
         IsDone = $isDone
+        IsLate = $isLate
+        SubText = (@($t.Description, $repeatLabel) | Where-Object { $_ }) -join ' · '
+        SubBrush = if ($isLate) { $script:ThemeTokens['LATE'] } else { $script:ThemeTokens['MUT'] }
+        CheckBrush = if ($isLate) { $script:ThemeTokens['LATE'] } else { $script:ThemeTokens['GHOST'] }
+        HeaderText = ''
+        HeaderVisibility = 'Collapsed'
+        HeaderBrush = $script:ThemeTokens['MUT']
     }
 }
 
 function Get-TaskScrollViewer {
     try { return $script:TaskList.Template.FindName('PART_ScrollViewer', $script:TaskList) } catch { return $null }
+}
+
+# Draws the progress ring clockwise from 12 o'clock (62x62 box, stroke 7).
+function Set-RingValue([double]$pct) {
+    if ($null -eq $script:HeroArc) { return }
+    if ($pct -le 0) { $script:HeroArc.Data = $null; return }
+    $angle = [math]::Min($pct, 99.99) / 100 * 2 * [math]::PI
+    $x = 31 + 27.5 * [math]::Sin($angle)
+    $y = 31 - 27.5 * [math]::Cos($angle)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $large = if ($pct -gt 50) { 1 } else { 0 }
+    $script:HeroArc.Data = [System.Windows.Media.Geometry]::Parse([string]::Format($inv, 'M 31,3.5 A 27.5,27.5 0 {0} 1 {1:0.###},{2:0.###}', $large, $x, $y))
 }
 
 function Refresh-List {
@@ -669,8 +690,19 @@ function Refresh-List {
             $views += $v
             $orderIdx++
         }
-        # Done tasks sink to the bottom; within each group the order is the user's manual order (drag to reorder).
-        $views = @($views | Sort-Object -Property @{Expression = { $_.IsDone }; Ascending = $true}, @{Expression = { $_.OrderIndex }; Ascending = $true})
+        # Overdue first, done last; within each group the order is the user's manual order (drag to reorder).
+        $rank = { if ($_.IsDone) { 2 } elseif ($script:Filter -eq 'today' -and -not $_.IsLate) { 1 } else { 0 } }
+        $views = @($views | Sort-Object -Property @{Expression = $rank; Ascending = $true}, @{Expression = { $_.OrderIndex }; Ascending = $true})
+        $last = ''
+        foreach ($v in $views) {
+            $name = if ($v.IsDone) { 'הושלמו' } elseif ($script:Filter -ne 'today') { '' } elseif ($v.IsLate) { 'באיחור' } else { 'בהמשך היום' }
+            if ($name -and $name -ne $last) {
+                $v.HeaderText = $name
+                $v.HeaderVisibility = 'Visible'
+                if ($v.IsLate -and -not $v.IsDone) { $v.HeaderBrush = $script:ThemeTokens['LATE'] }
+            }
+            $last = $name
+        }
         $script:TaskList.ItemsSource = [object[]]$views
         if ($null -ne $sv -and $script:TaskList.Items.Count -gt 0) {
             $sv.ScrollToVerticalOffset($offset)
@@ -715,25 +747,47 @@ function Handle-ListClick($s, $e) {
         return
     }
     switch ($src.Name) {
-        'EditCardBtn' { Show-TaskDialog $t }
-        'DelCardBtn' {
-            $r = Show-MessageDialog "למחוק את המשימה '$($t.Title)'?" 'מחיקת משימה' -Confirm
-            if ($r -eq 'yes') {
-                $script:Tasks = @($script:Tasks | Where-Object { $_.Id -ne $t.Id })
-                if ([string]$t.ExternalId -like 'todoist:*') {
-                    # Deleting here does not delete in Todoist, so remember not to bring it back.
-                    $script:TodoistHidden = @($script:TodoistHidden) + ([string]$t.ExternalId).Substring(8)
-                    Save-Settings
-                }
-                Save-Tasks
-                Refresh-List
-            }
-        }
+        'MoreBtn' { Show-CardMenu $src $t }
     }
 }
 
-# $day is the occurrence being marked. It differs from the current date when a
-# reminder that was snoozed before midnight is completed after it.
+function Remove-TaskWithConfirm([string]$id) {
+    $t = Find-TaskById $id
+    if ($null -eq $t) { return }
+    $r = Show-MessageDialog "למחוק את המשימה '$($t.Title)'?" 'מחיקת משימה' -Confirm
+    if ($r -ne 'yes') { return }
+    $script:Tasks = @($script:Tasks | Where-Object { $_.Id -ne $t.Id })
+    if ([string]$t.ExternalId -like 'todoist:*') {
+        # Deleting here does not delete in Todoist, so remember not to bring it back.
+        $script:TodoistHidden = @($script:TodoistHidden) + ([string]$t.ExternalId).Substring(8)
+        Save-Settings
+    }
+    Save-Tasks
+    Refresh-List
+}
+
+function Show-CardMenu($button, $task) {
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('CardMenu')
+    $menu.FlowDirection = 'RightToLeft'
+    foreach ($entry in @(@('Edit', 'עריכה'), @('Delete', 'מחיקה'))) {
+        $item = New-Object System.Windows.Controls.MenuItem
+        $item.Style = $script:Window.FindResource('CardMenuItem')
+        $item.Header = $entry[1]
+        $item.Tag = @($entry[0], [string]$task.Id)
+        $item.Add_Click({
+            $action, $id = $this.Tag
+            if ($action -eq 'Edit') { $t = Find-TaskById $id; if ($null -ne $t) { Show-TaskDialog $t } }
+            else { Remove-TaskWithConfirm $id }
+        })
+        $menu.Items.Add($item) > $null
+    }
+    $script:CardMenu = $menu
+    $menu.PlacementTarget = $button
+    $menu.Placement = 'Bottom'
+    $menu.IsOpen = $true
+}
+
 function Mark-TaskDone([string]$id, [bool]$done = $true, [switch]$Silent, [string]$day = '') {
     $t = Find-TaskById $id
     if ($null -eq $t) { return }
@@ -825,49 +879,70 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     $outer.Margin = New-Object System.Windows.Thickness(0)
     $outer.HorizontalAlignment = 'Stretch'
 
+    $head = New-Object System.Windows.Controls.DockPanel
+    $head.Margin = New-Object System.Windows.Thickness(0, 0, 0, 6)
+    $xBtn = New-Object System.Windows.Controls.Button
+    $xBtn.Content = [string][char]0xE711
+    $xBtn.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe MDL2 Assets')
+    $xBtn.Width = 30
+    $xBtn.Height = 30
+    $xBtn.Style = $script:IconBtnStyle
+    $xBtn.ToolTip = 'סגירה'
+    $xBtn.Add_Click({ Close-DialogOverlay })
+    # In a right-to-left panel "Right" is the far (visual left) side.
+    [System.Windows.Controls.DockPanel]::SetDock($xBtn, 'Right')
+    $head.Children.Add($xBtn) > $null
     $header = New-Object System.Windows.Controls.TextBlock
     $header.Text = if ($null -eq $existing) { 'משימה חדשה' } else { 'עריכת משימה' }
-    $header.FontSize = 21
+    $header.FontSize = 20
     $header.FontWeight = 'Bold'
     $header.Foreground = Get-Brush '#111827'
-    $header.Margin = New-Object System.Windows.Thickness(0, 0, 0, 4)
-    $outer.Children.Add($header) > $null
+    $header.VerticalAlignment = 'Center'
+    $head.Children.Add($header) > $null
+    $outer.Children.Add($head) > $null
 
-    $sub = New-Object System.Windows.Controls.TextBlock
-    $sub.Text = 'הגדירו שעה והתראה, והוסיפו כמה משימות באותו זמן במידת הצורך'
-    $sub.FontSize = 12
-    $sub.Foreground = Get-Brush '#6B7280'
-    $sub.Margin = New-Object System.Windows.Thickness(0, 0, 0, 18)
-    $outer.Children.Add($sub) > $null
-
-    $fieldsPanel = New-Object System.Windows.Controls.StackPanel
-    $fieldsPanel.Margin = New-Object System.Windows.Thickness(0, 0, 0, 6)
-
-    function Add-FieldV([string]$labelText, $control) {
+    function New-FieldLabel([string]$text) {
         $lbl = New-Object System.Windows.Controls.TextBlock
-        $lbl.Text = $labelText
+        $lbl.Text = $text
         $lbl.FontSize = 13
         $lbl.FontWeight = 'SemiBold'
-        $lbl.Foreground = Get-Brush '#374151'
-        $lbl.Margin = New-Object System.Windows.Thickness(0, 10, 0, 2)
-        $fieldsPanel.Children.Add($lbl) > $null
-        $fieldsPanel.Children.Add($control) > $null
+        $lbl.Foreground = Get-Brush '#6B7280'
+        $lbl.Margin = New-Object System.Windows.Thickness(0, 12, 0, 5)
         return $lbl
     }
+    # Two equal columns with a gap; returns the two stacks to fill.
+    function New-FieldPair($parent) {
+        $grid = New-Object System.Windows.Controls.Grid
+        foreach ($w in 1, 0, 1) {
+            $col = New-Object System.Windows.Controls.ColumnDefinition
+            $col.Width = if ($w) { New-Object System.Windows.GridLength(1, [System.Windows.GridUnitType]::Star) } else { New-Object System.Windows.GridLength(10) }
+            $grid.ColumnDefinitions.Add($col) > $null
+        }
+        foreach ($i in 0, 2) {
+            $stack = New-Object System.Windows.Controls.StackPanel
+            [System.Windows.Controls.Grid]::SetColumn($stack, $i)
+            $grid.Children.Add($stack) > $null
+        }
+        $parent.Children.Add($grid) > $null
+        return @($grid.Children[0], $grid.Children[1])
+    }
+
+    $fieldsPanel = New-Object System.Windows.Controls.StackPanel
 
     $timeBox = New-Object System.Windows.Controls.TextBox
     if ($null -ne $existing) { $timeBox.Text = $existing.Time }
     elseif ($initialTime -and (Get-TimeSpanSafe $initialTime)) { $timeBox.Text = $initialTime }
     else { $timeBox.Text = (Get-Date).AddMinutes(30).ToString('HH:mm') }
-    $timeBox.Width = 100
     $timeBox.FontSize = 15
     $timeBox.Padding = New-Object System.Windows.Thickness(8, 6, 8, 6)
+    $timeBox.Height = 38
+    $timeBox.FlowDirection = 'LeftToRight'
+    $timeBox.TextAlignment = 'Right'
     $timeBox.VerticalContentAlignment = 'Center'
 
     $repeatBox = New-Object System.Windows.Controls.ComboBox
-    $repeatBox.Width = 140
     $repeatBox.FontSize = 14
-    $repeatBox.Padding = New-Object System.Windows.Thickness(4)
+    $repeatBox.Height = 38
     $repeatBox.Items.Add('כל יום') > $null
     $repeatBox.Items.Add('שבועי') > $null
     $repeatBox.Items.Add('חד-פעמי') > $null
@@ -904,8 +979,9 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     }
 
     $onceDate = New-Object System.Windows.Controls.DatePicker
-    $onceDate.Width = 150
     $onceDate.FontSize = 14
+    $onceDate.Height = 38
+    $onceDate.VerticalContentAlignment = 'Center'
     $onceDate.SelectedDateFormat = 'Short'
     $onceDate.Visibility = if ($repeatBox.SelectedIndex -eq 2) { 'Visible' } else { 'Collapsed' }
     if ($null -ne $existing -and $existing.Repeat -eq 'Once' -and $existing.Date) {
@@ -916,14 +992,14 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     }
 
     $notifyCheck = New-Object System.Windows.Controls.CheckBox
-    $notifyCheck.Content = 'הצגת הודעה קופצת'
-    $notifyCheck.FontSize = 14
+    $notifyCheck.Style = $script:Window.FindResource('SwitchStyle')
+    $notifyCheck.ToolTip = 'הצגת הודעה קופצת'
     $notifyCheck.IsChecked = $true
     if ($null -ne $existing) { $notifyCheck.IsChecked = $existing.Notify }
 
     $remindBox = New-Object System.Windows.Controls.ComboBox
-    $remindBox.Width = 140
     $remindBox.FontSize = 14
+    $remindBox.Height = 38
     $remindBox.Items.Add('בזמן') > $null
     $remindBox.Items.Add('5 דקות לפני') > $null
     $remindBox.Items.Add('10 דקות לפני') > $null
@@ -939,17 +1015,35 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
         }
     }
 
-    Add-FieldV 'שעה' $timeBox
+    $first = New-FieldPair $fieldsPanel
+    $first[0].Children.Add((New-FieldLabel 'שעה')) > $null
+    $first[0].Children.Add($timeBox) > $null
+    $dateLabel = New-FieldLabel 'תאריך'
+    $first[1].Children.Add($dateLabel) > $null
+    $first[1].Children.Add($onceDate) > $null
 
-    Add-FieldV 'התראה' $notifyCheck
+    $second = New-FieldPair $fieldsPanel
+    $second[0].Children.Add((New-FieldLabel 'חזרה')) > $null
+    $second[0].Children.Add($repeatBox) > $null
+    $second[1].Children.Add((New-FieldLabel 'תזכורת')) > $null
+    $second[1].Children.Add($remindBox) > $null
 
-    Add-FieldV 'תזכורת' $remindBox
+    $daysLabel = New-FieldLabel 'ימים'
+    $fieldsPanel.Children.Add($daysLabel) > $null
+    $fieldsPanel.Children.Add($daysPanel) > $null
 
-    Add-FieldV 'חזרה' $repeatBox
-
-    $daysLabel = Add-FieldV 'ימים' $daysPanel
-
-    $dateLabel = Add-FieldV 'תאריך' $onceDate
+    $notifyRow = New-Object System.Windows.Controls.DockPanel
+    $notifyRow.Margin = New-Object System.Windows.Thickness(0, 16, 0, 0)
+    [System.Windows.Controls.DockPanel]::SetDock($notifyCheck, 'Right')
+    $notifyRow.Children.Add($notifyCheck) > $null
+    $notifyText = New-Object System.Windows.Controls.TextBlock
+    $notifyText.Text = 'התראה'
+    $notifyText.FontSize = 14
+    $notifyText.FontWeight = 'SemiBold'
+    $notifyText.Foreground = Get-Brush '#111827'
+    $notifyText.VerticalAlignment = 'Center'
+    $notifyRow.Children.Add($notifyText) > $null
+    $fieldsPanel.Children.Add($notifyRow) > $null
 
     function Update-RepeatRows {
         $daysPanel.Visibility = 'Collapsed'
@@ -964,13 +1058,7 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     Update-RepeatRows
     $repeatBox.Add_SelectionChanged({ Update-RepeatRows })
 
-    $rowsLabel = New-Object System.Windows.Controls.TextBlock
-    $rowsLabel.Text = 'משימות לביצוע'
-    $rowsLabel.FontSize = 14
-    $rowsLabel.FontWeight = 'SemiBold'
-    $rowsLabel.Foreground = Get-Brush '#374151'
-    $rowsLabel.Margin = New-Object System.Windows.Thickness(0, 2, 0, 0)
-    $outer.Children.Add($rowsLabel) > $null
+    $outer.Children.Add((New-FieldLabel 'מה צריך לעשות?')) > $null
 
     $rowsPanel = New-Object System.Windows.Controls.StackPanel
     $rowsPanel.Margin = New-Object System.Windows.Thickness(0, 0, 0, 4)
@@ -978,38 +1066,40 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     $script:dlgRowsPanel = $rowsPanel
 
     $addRowBtn = New-Object System.Windows.Controls.Button
-    $addRowBtn.Content = '+ הוספת משימה נוספת באותה שעה'
+    $addRowBtn.Content = '+ משימה נוספת באותה שעה'
     $addRowBtn.FontSize = 13
-    $addRowBtn.Padding = New-Object System.Windows.Thickness(12, 6, 12, 6)
-    $addRowBtn.Background = Get-Brush '#EEF2FF'
+    $addRowBtn.Style = $script:IconBtnStyle
     $addRowBtn.Foreground = Get-Brush $script:ThemeTokens['ACCENT']
-    $addRowBtn.BorderThickness = New-Object System.Windows.Thickness(0)
-    $addRowBtn.Cursor = 'Hand'
+    $addRowBtn.FontWeight = 'SemiBold'
     $addRowBtn.HorizontalAlignment = 'Left'
     $addRowBtn.Add_Click({ Add-DialogRow })
     $outer.Children.Add($addRowBtn) > $null
 
     $outer.Children.Add($fieldsPanel) > $null
 
-    $btnBar = New-Object System.Windows.Controls.StackPanel
-    $btnBar.Orientation = 'Horizontal'
-    $btnBar.HorizontalAlignment = 'Right'
-    $btnBar.Margin = New-Object System.Windows.Thickness(0, 22, 0, 0)
+    $btnBar = New-Object System.Windows.Controls.Grid
+    $btnBar.Margin = New-Object System.Windows.Thickness(0, 18, 0, 0)
+    foreach ($w in 2, 1) {
+        $col = New-Object System.Windows.Controls.ColumnDefinition
+        $col.Width = New-Object System.Windows.GridLength($w, [System.Windows.GridUnitType]::Star)
+        $btnBar.ColumnDefinitions.Add($col) > $null
+    }
 
     $cancelBtn = New-Object System.Windows.Controls.Button
     $cancelBtn.Content = 'ביטול'
-    $cancelBtn.Width = 110
-    $cancelBtn.Height = 38
+    $cancelBtn.Height = 40
     $cancelBtn.FontSize = 14
-    $cancelBtn.Margin = New-Object System.Windows.Thickness(0, 0, 10, 0)
+    $cancelBtn.Margin = New-Object System.Windows.Thickness(0, 0, 0, 0)
     $cancelBtn.Style = $script:SecondaryBtnStyle
     $cancelBtn.Add_Click({ Close-DialogOverlay })
+    [System.Windows.Controls.Grid]::SetColumn($cancelBtn, 1)
     $btnBar.Children.Add($cancelBtn) > $null
 
     $saveBtn = New-Object System.Windows.Controls.Button
     $saveBtn.Content = if ($null -eq $existing) { 'הוספה' } else { 'שמירה' }
-    $saveBtn.Width = 130
-    $saveBtn.Height = 38
+    $saveBtn.Height = 40
+    $saveBtn.Margin = New-Object System.Windows.Thickness(0, 0, 10, 0)
+    [System.Windows.Controls.Grid]::SetColumn($saveBtn, 0)
     $saveBtn.FontSize = 14
     $saveBtn.Style = $script:PrimaryBtnStyle
     $saveAction = {
@@ -1840,6 +1930,15 @@ function Find-ListBoxItemAt($list, [System.Windows.Point]$pos) {
 }
 
 # Drag & drop to reorder tasks (the manual order is kept by Refresh-List)
+function Move-TaskTo([int]$srcIdx, [int]$dstIdx) {
+    $list = [System.Collections.ArrayList]@($script:Tasks)
+    $item = $list[$srcIdx]
+    $list.RemoveAt($srcIdx)
+    if ($dstIdx -gt $srcIdx) { $dstIdx-- }
+    $list.Insert($dstIdx, $item)
+    $script:Tasks = @($list.ToArray())
+}
+
 function Enable-ListDragReorder {
     $script:TaskList.AllowDrop = $true
     $script:DragStartPoint = $null
@@ -1877,10 +1976,7 @@ function Enable-ListDragReorder {
                 if ($script:Tasks[$i].Id -eq [string]$target.DataContext.Id) { $dstIdx = $i }
             }
             if ($srcIdx -lt 0 -or $dstIdx -lt 0 -or $srcIdx -eq $dstIdx) { return }
-            $item = $script:Tasks[$srcIdx]
-            $script:Tasks.RemoveAt($srcIdx)
-            if ($dstIdx -gt $srcIdx) { $dstIdx-- }
-            $script:Tasks.Insert($dstIdx, $item)
+            Move-TaskTo $srcIdx $dstIdx
             Save-Tasks
             Refresh-List
         } catch { Write-Log ('List drop: ' + $_.Exception.Message) }
@@ -2831,33 +2927,67 @@ $script:MainXaml = @'
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="CheckBox">
-            <Grid Width="26" Height="26">
-              <Ellipse x:Name="bg" Fill="Transparent" RenderTransformOrigin="0.5,0.5">
-                <Ellipse.RenderTransform>
-                  <ScaleTransform x:Name="bgScale" ScaleX="1" ScaleY="1"/>
-                </Ellipse.RenderTransform>
-              </Ellipse>
-              <TextBlock x:Name="glyph" Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="16"
-                         Foreground="#C4CBD4" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            <Grid Width="24" Height="24" Background="Transparent">
+              <Ellipse x:Name="bg" Fill="Transparent" Stroke="{TemplateBinding BorderBrush}" StrokeThickness="2"/>
+              <TextBlock x:Name="glyph" Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="13" Foreground="#FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Hidden"/>
             </Grid>
             <ControlTemplate.Triggers>
-              <EventTrigger RoutedEvent="ToggleButton.Checked">
-                <EventTrigger.Actions>
-                  <BeginStoryboard>
-                    <Storyboard>
-                      <DoubleAnimation Storyboard.TargetName="bgScale" Storyboard.TargetProperty="ScaleX" From="1" To="0.72" Duration="0:0:0.08" AutoReverse="True"/>
-                      <DoubleAnimation Storyboard.TargetName="bgScale" Storyboard.TargetProperty="ScaleY" From="1" To="0.76" Duration="0:0:0.08" AutoReverse="True"/>
-                    </Storyboard>
-                  </BeginStoryboard>
-                </EventTrigger.Actions>
-              </EventTrigger>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="glyph" Property="Foreground" Value="#8B93A3"/>
+                <Setter TargetName="bg" Property="Stroke" Value="@ACCENT@"/>
               </Trigger>
               <Trigger Property="IsChecked" Value="True">
-                <Setter TargetName="bg" Property="Fill" Value="#D1FAE5"/>
-                <Setter TargetName="glyph" Property="Foreground" Value="#10B981"/>
+                <Setter TargetName="bg" Property="Fill" Value="#4F46E5"/>
+                <Setter TargetName="bg" Property="Stroke" Value="#4F46E5"/>
+                <Setter TargetName="glyph" Property="Visibility" Value="Visible"/>
               </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SwitchStyle" TargetType="CheckBox">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <Border x:Name="track" Width="40" Height="22" CornerRadius="11" Background="@GHOST@" FlowDirection="LeftToRight">
+              <Ellipse x:Name="knob" Width="16" Height="16" Fill="#FFFFFF" HorizontalAlignment="Right" Margin="3,0"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="track" Property="Background" Value="#4F46E5"/>
+                <Setter TargetName="knob" Property="HorizontalAlignment" Value="Left"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="track" Property="Opacity" Value="0.8"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="CardMenu" TargetType="ContextMenu">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ContextMenu">
+            <Border Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="10" Padding="4" MinWidth="120">
+              <ItemsPresenter/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="CardMenuItem" TargetType="MenuItem">
+      <Setter Property="Foreground" Value="@TEXT@"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="MenuItem">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="7" Padding="12,7">
+              <ContentPresenter ContentSource="Header"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="bd" Property="Background" Value="@HOVER2@"/></Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
@@ -2865,7 +2995,7 @@ $script:MainXaml = @'
     </Style>
     <Style TargetType="ScrollBar">
       <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="Width" Value="10"/>
+      <Setter Property="Width" Value="8"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="ScrollBar">
@@ -3000,116 +3130,80 @@ $script:MainXaml = @'
         <RowDefinition Height="Auto"/>
       </Grid.RowDefinitions>
 
-      <Grid Grid.Row="0" Margin="18,9,18,6">
+      <Grid Grid.Row="0" Margin="16,12,16,10">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="*"/>
           <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
-        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,0">
-          <Border Width="30" Height="30" CornerRadius="9" Background="@TINT@" VerticalAlignment="Center" Margin="0,0,8,0">
-            <Image x:Name="AppIconImg" Width="18" Height="18" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <Border Width="32" Height="32" CornerRadius="9" Background="@TINT@" Margin="0,0,10,0">
+            <Image x:Name="AppIconImg" Width="19" Height="19" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
           </Border>
-          <TextBlock Text="משימות יומיות" FontSize="16" FontWeight="Bold" Foreground="@TEXT@" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+          <TextBlock Text="משימות יומיות" FontSize="18" FontWeight="Bold" Foreground="@TEXT@" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
         </StackPanel>
-        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
-                    shell:WindowChrome.IsHitTestVisibleInChrome="True">
-          <Button x:Name="SoundBtn" Content="&#xE767;" FontFamily="Segoe MDL2 Assets" Width="34" Height="30" Margin="0,0,5,0" FontSize="15" Padding="0" Style="{StaticResource FilterStyle}" ToolTip="צליל התראות: מופעל"/>
-          <Button x:Name="MinBtn" Content="&#xE921;" FontFamily="Segoe MDL2 Assets" Width="34" Height="30" Margin="0,0,5,0" FontSize="14" Padding="0" Style="{StaticResource FilterStyle}" ToolTip="מזעור"/>
-          <Button x:Name="CloseBtn" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" Width="34" Height="30" FontSize="14" Padding="0" Foreground="@MUT@" Style="{StaticResource FilterStyle}" ToolTip="סגירה למגש"/>
+        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+          <Button x:Name="SearchToggleBtn" Content="&#xE721;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="14" Style="{StaticResource IconBtnStyle}" ToolTip="חיפוש במשימות (Ctrl+F)"/>
+          <Button x:Name="MinBtn" Content="&#xE921;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="12" Style="{StaticResource IconBtnStyle}" ToolTip="מזעור"/>
+          <Button x:Name="CloseBtn" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="12" Style="{StaticResource IconBtnStyle}" ToolTip="סגירה למגש"/>
         </StackPanel>
-      </Grid>          <Border Grid.Row="1" Margin="16,0,16,14" CornerRadius="16" Padding="20,16" BorderBrush="@BORDER@" BorderThickness="1">
-        <Border.Background>
-          <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-            <GradientStop Color="@HERO1@" Offset="0"/>
-            <GradientStop Color="@HERO2@" Offset="1"/>
-          </LinearGradientBrush>
-        </Border.Background>
+      </Grid>
+
+      <Border Grid.Row="1" Margin="16,0,16,10" CornerRadius="16" Padding="16,14" Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1">
         <Grid>
-          <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-          </Grid.RowDefinitions>
-          <TextBlock x:Name="TopDate" Text="" FontSize="12" Foreground="@MUT@" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-          <Grid Grid.Row="1" Margin="0,6,0,0">
-            <Grid.ColumnDefinitions>
-              <ColumnDefinition Width="*"/>
-              <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-            <StackPanel>
-              <TextBlock Text="היום" FontSize="12.5" Foreground="@MUT@" FontWeight="SemiBold"/>
-              <TextBlock x:Name="HeroText" Text="0 מתוך 0 הושלמו" FontSize="22" FontWeight="Bold" Foreground="@TEXT@" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
-              <TextBlock x:Name="HeroStreak" Text="" FontSize="12" Foreground="@MUT@" Margin="0,3,0,0"/>
-            </StackPanel>
-            <TextBlock x:Name="HeroPct" FlowDirection="LeftToRight" Grid.Column="1" Text="0%" FontSize="36" FontWeight="ExtraBold" Foreground="@ACCENT@" VerticalAlignment="Center" Opacity="0.95"/>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <Grid Width="62" Height="62" Margin="0,0,14,0" VerticalAlignment="Center">
+            <Grid FlowDirection="LeftToRight">
+              <Ellipse Stroke="@TINT@" StrokeThickness="7"/>
+              <Path x:Name="HeroArc" Stroke="@ACCENT@" StrokeThickness="7"/>
+            </Grid>
+            <TextBlock x:Name="HeroPct" FlowDirection="LeftToRight" Text="0%" FontSize="14" FontWeight="Bold" Foreground="@TEXT@" HorizontalAlignment="Center" VerticalAlignment="Center"/>
           </Grid>
-          <Grid Grid.Row="2" Margin="0,12,0,0">
-            <Border Background="@TRACK@" CornerRadius="6" Height="12"/>
-            <ProgressBar x:Name="HeroBar" Height="12" Minimum="0" Maximum="100" Value="0">
-              <ProgressBar.Template>
-                <ControlTemplate TargetType="ProgressBar">
-                  <Grid>
-                    <Border x:Name="PART_Track" Background="@TRACK@" CornerRadius="6"/>
-                    <Border x:Name="PART_Indicator" Background="#4F46E5" CornerRadius="6" HorizontalAlignment="Left"/>
-                  </Grid>
-                </ControlTemplate>
-              </ProgressBar.Template>
-            </ProgressBar>
-          </Grid>
-          <TextBlock x:Name="HeroHint" Grid.Row="3" Text="הוסיפו משימה ותתחילו לתכנן את היום" FontSize="12.5" Foreground="@MUT@" Margin="0,9,0,0" TextWrapping="Wrap"/>
+          <StackPanel Grid.Column="1" VerticalAlignment="Center">
+            <TextBlock x:Name="TopDate" FontSize="12.5" Foreground="@MUT@" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="HeroText" Text="0 מתוך 0 הושלמו" FontSize="20" FontWeight="Bold" Foreground="@TEXT@" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="HeroHint" FontSize="12.5" Foreground="@MUT@" TextWrapping="Wrap"/>
+            <TextBlock x:Name="HeroStreak" FontSize="12" Foreground="@MUT@"/>
+          </StackPanel>
+          <!-- Invisible: its animated value drives the ring. -->
+          <ProgressBar x:Name="HeroBar" Minimum="0" Maximum="100" Value="0" Visibility="Collapsed"/>
         </Grid>
       </Border>
 
-      <Border Grid.Row="2" Margin="16,0,16,14" CornerRadius="12" Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" Padding="14">
+      <Border Grid.Row="2" Margin="16,0,16,10" CornerRadius="13" Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" Padding="6">
         <Grid>
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*"/>
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
           <Grid>
-            <Grid.ColumnDefinitions>
-              <ColumnDefinition Width="*"/>
-              <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-            <Grid>
-              <TextBlock x:Name="QuickHint" Text="הוספה מהירה — כתבו משימה ולחצו Enter" FontSize="13" Foreground="@MUT@" VerticalAlignment="Center" Margin="10,0,0,0" IsHitTestVisible="False"/>
-              <TextBox x:Name="QuickBox" FontSize="13" HorizontalAlignment="Stretch" Background="Transparent">
-                <TextBox.Style>
-                  <Style TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
-                    <Setter Property="FontSize" Value="13"/>
-                    <Setter Property="Padding" Value="10,7"/>
-                    <Setter Property="BorderBrush" Value="Transparent"/>
-                    <Setter Property="VerticalContentAlignment" Value="Center"/>
-                  </Style>
-                </TextBox.Style>
-              </TextBox>
-            </Grid>
-            <Button x:Name="AddBtn" Grid.Column="1" Content="&#xE710;" FontFamily="Segoe MDL2 Assets" Width="36" Height="36" Margin="10,0,0,0" FontSize="15" Padding="0" IsTabStop="True" Style="{StaticResource PrimaryBtnStyle}" ToolTip="הוספת משימה מפורטת"/>
+            <TextBlock x:Name="QuickHint" Text="כתבו משימה ולחצו Enter" FontSize="13.5" Foreground="@MUT@" VerticalAlignment="Center" Margin="10,0,0,0" IsHitTestVisible="False"/>
+            <TextBox x:Name="QuickBox" FontSize="13.5" HorizontalAlignment="Stretch" Background="Transparent">
+              <TextBox.Style>
+                <Style TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+                  <Setter Property="FontSize" Value="13.5"/>
+                  <Setter Property="Padding" Value="8,6"/>
+                  <Setter Property="BorderBrush" Value="Transparent"/>
+                </Style>
+              </TextBox.Style>
+            </TextBox>
           </Grid>
+          <Button x:Name="AddBtn" Grid.Column="1" Content="&#xE710;" FontFamily="Segoe MDL2 Assets" Width="36" Height="36" Margin="8,0,0,0" FontSize="15" Padding="0" IsTabStop="True" Style="{StaticResource PrimaryBtnStyle}" ToolTip="הוספת משימה מפורטת"/>
         </Grid>
       </Border>
 
-      <StackPanel Grid.Row="3" Margin="14,0,14,10">
-        <Grid>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="Auto"/>
-          </Grid.ColumnDefinitions>
-          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-            <TextBlock Text="רשימת משימות" FontSize="14" FontWeight="Bold" Foreground="@TEXT@" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-            <Button x:Name="SearchToggleBtn" Content="&#xE721;" FontFamily="Segoe MDL2 Assets" Width="30" Height="30" Margin="8,0,0,0" FontSize="14" Padding="0" Style="{StaticResource FilterStyle}" ToolTip="חיפוש במשימות (Ctrl+F)"/>
-          </StackPanel>
-          <TextBlock x:Name="FilterSummary" Grid.Column="1" FontSize="11.5" Foreground="@MUT@" VerticalAlignment="Center"/>
-        </Grid>
-        <Border Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="10" Padding="3" Margin="0,8,0,0" HorizontalAlignment="Right">
-          <StackPanel Orientation="Horizontal">
-            <Button x:Name="FiltToday" Content="היום" Margin="0,0,2,0" MinWidth="54" Style="{StaticResource FilterStyle}"/>
-            <Button x:Name="FiltTomorrow" Content="מחר" Margin="0,0,2,0" MinWidth="54" Style="{StaticResource FilterStyle}"/>
-            <Button x:Name="FiltWeek" Content="השבוע" Margin="0,0,2,0" MinWidth="54" Style="{StaticResource FilterStyle}"/>
-            <Button x:Name="FiltAll" Content="הכל" MinWidth="54" Style="{StaticResource FilterStyle}"/>
-          </StackPanel>
+      <StackPanel Grid.Row="3" Margin="16,0,16,8">
+        <Border Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="11" Padding="3">
+          <UniformGrid Columns="4">
+            <Button x:Name="FiltToday" Content="היום" Style="{StaticResource FilterStyle}"/>
+            <Button x:Name="FiltTomorrow" Content="מחר" Style="{StaticResource FilterStyle}"/>
+            <Button x:Name="FiltWeek" Content="השבוע" Style="{StaticResource FilterStyle}"/>
+            <Button x:Name="FiltAll" Content="הכל" Style="{StaticResource FilterStyle}"/>
+          </UniformGrid>
         </Border>
+        <TextBlock x:Name="FilterSummary" Visibility="Collapsed"/>
         <Grid x:Name="SearchWrap" Margin="0,8,0,0" Visibility="Collapsed">
           <TextBox x:Name="SearchBox" Margin="34,0,0,0" FontSize="13" Padding="10,7" BorderBrush="@BORDER@" VerticalContentAlignment="Center" FlowDirection="RightToLeft"/>
           <Button x:Name="SearchClearBtn" Width="26" Height="26" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="4,0,0,0" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="12" Padding="0" Style="{StaticResource IconBtnStyle}" ToolTip="ניקוי חיפוש" Visibility="Collapsed"/>
@@ -3141,60 +3235,51 @@ $script:MainXaml = @'
           </ListBox.ItemContainerStyle>
           <ListBox.ItemTemplate>
             <DataTemplate>
-              <Border CornerRadius="12" BorderBrush="@BORDER@" BorderThickness="1" Padding="12,10" ToolTip="גרירה לסידור מחדש">
-                <Border.Style>
-                  <Style TargetType="Border">
-                    <Setter Property="Background" Value="@CARD@"/>
-                    <Style.Triggers>
-                      <DataTrigger Binding="{Binding IsDone}" Value="True">
-                        <Setter Property="Background" Value="@CARDDONE@"/>
-                      </DataTrigger>
-                    </Style.Triggers>
-                  </Style>
-                </Border.Style>
-                <Border.Effect>
-                  <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.07" Color="#000000"/>
-                </Border.Effect>
-                <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <CheckBox IsChecked="{Binding IsDone, Mode=OneWay}" Style="{StaticResource TaskCheckStyle}" VerticalAlignment="Center" Margin="2,0,12,0" ToolTip="סימון משימה כהושלמה"/>
-                  <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding Title}" FontSize="13.5" FontWeight="SemiBold" TextWrapping="Wrap">
-                      <TextBlock.Style>
-                        <Style TargetType="TextBlock">
-                          <Setter Property="Foreground" Value="@TEXT@"/>
-                          <Style.Triggers>
-                            <DataTrigger Binding="{Binding IsDone}" Value="True">
-                              <Setter Property="TextDecorations" Value="Strikethrough"/>
-                              <Setter Property="Foreground" Value="#9CA3AF"/>
-                            </DataTrigger>
-                          </Style.Triggers>
-                        </Style>
-                      </TextBlock.Style>
-                    </TextBlock>
-                    <TextBlock Text="{Binding Description}" FontSize="12" Foreground="@MUT@" TextWrapping="Wrap" Margin="0,2,0,0" Visibility="{Binding DescVisibility}"/>
-                    <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
-                      <Border Background="@PILL@" CornerRadius="7" Padding="8,2">
-                        <TextBlock Text="{Binding RepeatDisplay}" FontSize="10.5" Foreground="@MUT@"/>
-                      </Border>
-                      <TextBlock Text="&#xEA8F;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="@MUT@" Margin="6,1,0,0" Visibility="{Binding BellVisibility}" ToolTip="מפעילה התראה"/>
+              <StackPanel>
+                <TextBlock Text="{Binding HeaderText}" Visibility="{Binding HeaderVisibility}" Foreground="{Binding HeaderBrush}" FontSize="12.5" FontWeight="Bold" Margin="4,2,4,6"/>
+                <Border CornerRadius="13" BorderThickness="1" Padding="12,9" ToolTip="גרירה לסידור מחדש">
+                  <Border.Style>
+                    <Style TargetType="Border">
+                      <Setter Property="Background" Value="@CARD@"/>
+                      <Setter Property="BorderBrush" Value="@BORDER@"/>
+                      <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsDone}" Value="True">
+                          <Setter Property="Background" Value="@CARDDONE@"/>
+                          <Setter Property="Opacity" Value="0.65"/>
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding IsLate}" Value="True">
+                          <Setter Property="BorderBrush" Value="@LATE@"/>
+                        </DataTrigger>
+                      </Style.Triggers>
+                    </Style>
+                  </Border.Style>
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto"/>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="Auto"/>
+                      <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <CheckBox IsChecked="{Binding IsDone, Mode=OneWay}" BorderBrush="{Binding CheckBrush}" Style="{StaticResource TaskCheckStyle}" VerticalAlignment="Center" Margin="0,0,12,0" ToolTip="סימון משימה כהושלמה"/>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding Title}" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="@TEXT@">
+                        <TextBlock.Style>
+                          <Style TargetType="TextBlock">
+                            <Style.Triggers>
+                              <DataTrigger Binding="{Binding IsDone}" Value="True">
+                                <Setter Property="TextDecorations" Value="Strikethrough"/>
+                              </DataTrigger>
+                            </Style.Triggers>
+                          </Style>
+                        </TextBlock.Style>
+                      </TextBlock>
+                      <TextBlock Text="{Binding SubText}" FontSize="12.5" Foreground="{Binding SubBrush}" TextWrapping="Wrap"/>
                     </StackPanel>
-                  </StackPanel>
-                  <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="10,0,10,0" HorizontalAlignment="Center" MinWidth="58">
-                    <TextBlock Text="{Binding TimeDisplay}" FontSize="13" FontWeight="Bold" Foreground="{Binding TimeBrush}" HorizontalAlignment="Center"/>
-                    <TextBlock Text="{Binding TimeLeftText}" FontSize="11" Foreground="{Binding TimeLeftBrush}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
-                  </StackPanel>
-                  <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button x:Name="EditCardBtn" Content="&#xE70F;" FontFamily="Segoe MDL2 Assets" Width="28" Height="28" FontSize="14" Padding="0" Style="{StaticResource IconBtnStyle}" ToolTip="עריכה"/>
-                    <Button x:Name="DelCardBtn" Content="&#xE74D;" FontFamily="Segoe MDL2 Assets" Width="28" Height="28" FontSize="14" Padding="0" Margin="3,0,0,0" Foreground="#EF4444" Style="{StaticResource IconBtnStyle}" ToolTip="מחיקה"/>
-                  </StackPanel>
-                </Grid>
-              </Border>
+                    <TextBlock Grid.Column="2" Text="{Binding TimeDisplay}" FlowDirection="LeftToRight" FontSize="14" FontWeight="Bold" Foreground="{Binding TimeBrush}" VerticalAlignment="Center" Margin="10,0,6,0"/>
+                    <Button x:Name="MoreBtn" Grid.Column="3" Content="&#xE712;" FontFamily="Segoe MDL2 Assets" Width="28" Height="28" FontSize="14" Padding="0" Style="{StaticResource IconBtnStyle}" ToolTip="עריכה ומחיקה"/>
+                  </Grid>
+                </Border>
+              </StackPanel>
             </DataTemplate>
           </ListBox.ItemTemplate>
         </ListBox>
@@ -3211,7 +3296,7 @@ $script:MainXaml = @'
             <ColumnDefinition Width="*"/>
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
-          <TextBlock x:Name="TrayHint" Text="התוכנה פועלת ברקע במגש המערכת · לחיצה על ✕ ממזערת למגש" FontSize="11" Foreground="@MUT@" TextWrapping="Wrap" VerticalAlignment="Center"/>
+          <TextBlock x:Name="TrayHint" Text="פועלת ברקע במגש המערכת" FontSize="11" Foreground="@MUT@" TextWrapping="Wrap" VerticalAlignment="Center"/>
           <ToggleButton x:Name="SettingsBtn" Grid.Column="1" Content="&#xE713;" FontFamily="Segoe MDL2 Assets" Width="34" Height="30" Margin="8,0,0,0" FontSize="15" Padding="0" Background="@CARD@" Foreground="@TEXT2@" BorderThickness="0" Cursor="Hand" Style="{StaticResource ToggleBtnStyle}" ToolTip="הגדרות"/>
           <Popup x:Name="SettingsPopup" Grid.ColumnSpan="2" Placement="Bottom" AllowsTransparency="True" StaysOpen="False" IsOpen="False">
             <Border Background="@CARD@" CornerRadius="12" BorderBrush="@BORDER@" BorderThickness="1" Padding="16,12" MinWidth="250" Margin="0,6,0,0">
@@ -3234,7 +3319,7 @@ $script:MainXaml = @'
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                   </Grid.ColumnDefinitions>
-                  <TextBlock Text="&#xE767;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="@MUT@" VerticalAlignment="Center" ToolTip="עוצמת הצליל"/>
+                  <Button x:Name="SoundBtn" Content="&#xE767;" FontFamily="Segoe MDL2 Assets" Width="28" Height="28" FontSize="13" Padding="0" Style="{StaticResource IconBtnStyle}" ToolTip="צליל התראות: מופעל"/>
                   <Slider x:Name="SoundVolumeSlider" Grid.Column="1" Minimum="0" Maximum="100" Value="70" VerticalAlignment="Center" Margin="8,0" ToolTip="עוצמת צליל ההתראה"/>
                   <TextBlock x:Name="SoundVolumeLabel" FlowDirection="LeftToRight" Grid.Column="2" Text="70%" FontSize="11" Foreground="@MUT@" VerticalAlignment="Center" MinWidth="32" TextAlignment="Right"/>
                 </Grid>
@@ -3268,7 +3353,7 @@ $script:MainXaml = @'
         <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
                       HorizontalContentAlignment="Center" VerticalContentAlignment="Center">
           <Border x:Name="DlgCard" Background="@CARD@" CornerRadius="14" BorderBrush="@BORDER@" BorderThickness="1"
-                  MaxWidth="310" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="14">
+                  MaxWidth="340" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="14">
             <Grid>
               <StackPanel x:Name="DlgContent" Margin="18,16,18,16"/>
               <StackPanel x:Name="DlgMsgContent" Margin="18,16,18,16" Visibility="Collapsed" Background="@CARD@"/>
@@ -3443,15 +3528,17 @@ function Init-App {
     $script:HeroPct = $win.FindName('HeroPct')
     $script:HeroStreak = $win.FindName('HeroStreak')
     $script:HeroHint = $win.FindName('HeroHint')
+    $script:HeroArc = $win.FindName('HeroArc')
+    $script:HeroBar.Add_ValueChanged({ Set-RingValue $this.Value })
     $script:FilterSummary = $win.FindName('FilterSummary')
     $script:TopDate = $win.FindName('TopDate')
     $script:SearchToggleBtn = $win.FindName('SearchToggleBtn')
     $script:DlgOverlay = $win.FindName('DlgOverlay')
     $script:DlgContent = $win.FindName('DlgContent')
     $script:DlgMsgContent = $win.FindName('DlgMsgContent')
-    $script:SoundBtn = $win.FindName('SoundBtn')
-    $script:SettingsBtn = $win.FindName('SettingsBtn')
+        $script:SettingsBtn = $win.FindName('SettingsBtn')
     $script:SettingsPopup = $win.FindName('SettingsPopup')
+    $script:SoundBtn = $script:SettingsPopup.FindName('SoundBtn')
     $minBtn = $win.FindName('MinBtn')
     $closeBtn = $win.FindName('CloseBtn')
     $script:AppIconImg = $win.FindName('AppIconImg')
