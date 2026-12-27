@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -28,13 +28,3 @@ jobs:
         run: |
           ./tools/tests/run-snooze.ps1
           exit $LASTEXITCODE
-      - name: Screenshots
-        shell: powershell
-        run: ./tools/shots/run.ps1
-      - shell: bash
-        run: |
-          git config user.name github-actions
-          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git add shots
-          git commit -m "Add UI screenshots" || exit 0
-          git push
