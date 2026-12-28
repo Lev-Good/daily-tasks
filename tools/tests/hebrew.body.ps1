@@ -39,6 +39,11 @@ try {
     }
     Check "hebrew: 21915 days over 300 years match ($n, $hash)" ($n -eq 21915 -and $hash -eq 540892376)
     Check 'hebrew: letters' (((1, 9, 15, 16, 20, 21, 30, 5786, 5750, 5800 | ForEach-Object { Format-HebrewNumber $_ }) -join ' ') -eq 'א׳ ט׳ ט״ו ט״ז כ׳ כ״א ל׳ תשפ״ו תש״נ ת״ת')
+    $days = 'א׳ ב׳ ג׳ ד׳ ה׳ ו׳ ז׳ ח׳ ט׳ י׳ י״א י״ב י״ג י״ד ט״ו ט״ז י״ז י״ח י״ט כ׳ כ״א כ״ב כ״ג כ״ד כ״ה כ״ו כ״ז כ״ח כ״ט ל׳'
+    Check 'hebrew: every day of the month' (((1..30 | ForEach-Object { Format-HebrewNumber $_ }) -join ' ') -eq $days)
+    Check 'hebrew: years' (((5715, 5716, 5717, 5719, 5744, 5787 | ForEach-Object { Format-HebrewNumber $_ }) -join ' ') -eq 'תשט״ו תשט״ז תשי״ז תשי״ט תשמ״ד תשפ״ז')
+    $read = @(for ($i = 1; $i -le 30; $i++) { (Find-HebrewDate "x $(@($days -split ' ')[$i - 1]) בניסן").Day })
+    Check 'quick: every day of the month is understood' (($read -join ' ') -eq ((1..30) -join ' '))
     Check 'hebrew: text of a day' ((Format-HebrewDate ([datetime]'2026-03-03') -Year) -eq 'י״ד באדר תשפ״ו' -and (Format-HebrewDate ([datetime]'2027-03-16')) -eq 'ז׳ באדר ב׳')
     Check 'hebrew: out of range is empty, not an error' ((Format-HebrewDate ([datetime]'1500-01-01')) -eq '' -and $null -eq (Get-HebrewDate $null))
 
