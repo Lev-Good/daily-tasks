@@ -155,16 +155,13 @@ try {
     $global:FakeNow = [datetime]'2026-03-03T12:00:00'; $script:NotifiedIds = @{}
 
     # Whatever calendar Windows uses, the Gregorian side stays Gregorian. The second CI step sets the Hebrew one.
-    if ($env:HEBREW_WINDOWS) {
-        $raw = New-Object System.Globalization.CultureInfo('he-IL')
-        Check "windows calendar: Windows itself is Hebrew now ($(([datetime]'2026-03-03').ToString('d MMMM yyyy', $raw)))" ($raw.DateTimeFormat.Calendar -is [System.Globalization.HebrewCalendar])
-    }
+    if ($script:RawToday) { Check "windows calendar: the process really started in Hebrew ($($script:RawToday))" ($script:RawToday -notmatch '^\d{4}-') }
     $script:inTimer = ''
     $script:q1 = New-Object System.Windows.Threading.DispatcherTimer; $script:q1.Interval = [TimeSpan]::FromMilliseconds(20)
     $script:q1.Add_Tick({ $script:q1.Stop(); $script:inTimer = Get-TodayStr }); $script:q1.Start(); Pump 300
     Check 'windows calendar: also inside timers and clicks' ($script:inTimer -eq '2026-03-03')
     Refresh-List
-    Check "windows calendar: header month ($($script:TopDate.Text))" ($script:TopDate.Text -eq 'יום שלישי, י״ד באדר · 3 במרץ')
+    Check "windows calendar: header month ($($script:TopDate.Text))" (($script:TopDate.Text -replace [char]0xA0, ' ') -eq 'יום שלישי, י״ד באדר · 3 במרץ')
     $wrong = 0; $heb = New-Object System.Globalization.CultureInfo('he-IL'); $heb.DateTimeFormat.Calendar = New-Object System.Globalization.HebrewCalendar
     for ($d = [datetime]'2025-09-23'; $d -lt [datetime]'2027-10-02'; $d = $d.AddDays(1)) { if ((Repair-Day $d.ToString('yyyy-MM-dd', $heb)) -ne $d.ToString('yyyy-MM-dd')) { $wrong++ } }
     Check "windows calendar: all 739 old spellings are repaired ($wrong wrong)" ($wrong -eq 0)
@@ -204,7 +201,7 @@ try {
     Check 'dialog: saved' ($script:Tasks[0].Repeat -eq 'HebrewYearly' -and $script:Tasks[0].Date -eq '2026-02-24' -and $script:Tasks[0].HebrewAdar -eq 1)
     $script:cells = ''
     During { Show-MonthDialog } { $script:cells = ($script:MonthBox.Children[0].Children[2].Text -replace "`n", ' ') + '|' + $script:MonthBox.Children[2].Text; Close-DialogOverlay }
-    Check 'month view: Hebrew title and day' ($script:cells -like 'מרץ 2026 אדר-ניסן תשפ״ו|יום שלישי, 3 במרץ · י״ד באדר תשפ״ו')
+    Check 'month view: Hebrew title and day' (($script:cells -replace [char]0xA0, ' ') -like 'מרץ 2026 אדר-ניסן תשפ״ו|יום שלישי, 3 במרץ · י״ד באדר תשפ״ו')
 
     # Reminder
     $script:NotifiedIds = @{}; $script:Tasks = @((HT 'HebrewYearly' '2025-03-14')); $script:Tasks[0].Time = '13:00'; $script:Tasks[0].Notify = $true

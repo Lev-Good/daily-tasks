@@ -12,24 +12,32 @@ jobs:
   test:
     runs-on: windows-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        body: [snooze-midnight, integrations, design, reminders, robustness, features, extras, guide, hebrew]
+    name: ${{ matrix.body }}
     steps:
-      - shell: powershell
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Old version (expected to fail)
+        if: matrix.body == 'snooze-midnight'
+        shell: powershell
         run: |
-          $h = New-Object Globalization.CultureInfo('he-IL', $false); $h.DateTimeFormat.Calendar = New-Object Globalization.GregorianCalendar
-          foreach ($f in 'dddd, ', 'dddd, d MMMM', 'MMMM yyyy') { $x = ([datetime]'2026-03-03').ToString($f, $h); $f + ' => ' + (($x.ToCharArray() | % { '{0:X4}' -f [int]$_ }) -join ' ') }
-          Set-Culture he-IL
-          $cs = '[DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool SetLocaleInfo(int locale, int type, string data);'
-          @"
-          `$t = Add-Type -PassThru -Name L -Namespace W -MemberDefinition '$cs'
-          'set: ' + `$t::SetLocaleInfo(0x400, 0x1009, '8') + ' ' + [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-          "@.Trim() -replace '(?m)^ +','' | Set-Content set.ps1
-          Get-Content set.ps1
-          $show = "(Get-Culture).Name + ' ' + (Get-Culture).DateTimeFormat.Calendar + ' ' + (Get-Date).ToString('yyyy-MM-dd') + ' | ' + [Globalization.CultureInfo]::CurrentCulture.UseUserOverride + ' | ' + ((Get-Culture).OptionalCalendars -join ',')"
-          powershell -NoProfile -ExecutionPolicy Bypass -File set.ps1
-          powershell -NoProfile -Command $show
-          Get-ItemProperty 'HKCU:\Control Panel\International' | Format-List iCalendarType, LocaleName, sShortDate, sLongDate
-          Set-ItemProperty 'HKCU:\Control Panel\International' -Name iCalendarType -Value '8'
-          Set-ItemProperty 'HKCU:\Control Panel\International' -Name sShortDate -Value 'dd MMMM yyyy'
-          powershell -NoProfile -Command $show
-          powershell -NoProfile -Command '[Globalization.CultureInfo]::CurrentCulture.Calendar; [datetime]::Now.ToString(); [datetime]::Now.ToString("yyyy-MM-dd")'
+          cmd /c "git show v1.4.12:DailyTasks.ps1 > $env:RUNNER_TEMP\old.ps1"
+          ./tools/tests/run.ps1 -Script "$env:RUNNER_TEMP\old.ps1"
+          Write-Host "old version: $LASTEXITCODE failed checks"
           exit 0
+      - name: This branch
+        shell: powershell
+        run: |
+          ./tools/tests/run.ps1 -Body ${{ matrix.body }}
+          exit $LASTEXITCODE
+      # The app starts in a process whose culture already has the Hebrew calendar.
+      - name: Again as in a Windows with the Hebrew calendar
+        if: always()
+        shell: powershell
+        run: |
+          ./tools/tests/run.ps1 -Body ${{ matrix.body }} -HebrewCalendar
+          exit $LASTEXITCODE
