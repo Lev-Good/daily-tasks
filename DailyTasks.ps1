@@ -62,6 +62,14 @@ function Set-GregorianCulture {
 }
 Set-GregorianCulture
 
+# Hebrew month and weekday names, always of the Gregorian calendar (a Hebrew calendar
+# chosen in Windows would otherwise replace it here too).
+function Get-HebrewCulture {
+    $c = New-Object System.Globalization.CultureInfo('he-IL', $false)
+    $c.DateTimeFormat.Calendar = New-Object System.Globalization.GregorianCalendar
+    return $c
+}
+
 # Single instance: the first process owns the mutex; a second launch asks the
 # running instance to show its window and exits. Every step is guarded - if the
 # mutex cannot be created at all (locked-down machine) the app still starts
@@ -406,17 +414,22 @@ function Get-HebrewDays($t, [datetime]$from, [int]$count) {
     return $days
 }
 
+# "ט״ו" -> 15; 0 when it is not a day of a month.
+function ConvertFrom-HebrewDay([string]$text) {
+    $plain = $text -replace '["''\u05F3\u05F4\u201D\u2019]', ''
+    for ($i = 1; $i -le 30; $i++) { if (((Format-HebrewNumber $i) -replace '[\u05F3\u05F4]', '') -eq $plain) { return $i } }
+    return 0
+}
+
 # Finds "כ״ה בכסלו", with or without a year. Returns the matched text, month, day and year (0 = none).
 function Find-HebrewDate([string]$text) {
     $q = '["''\u05F3\u05F4\u201D\u2019]'
     $months = 'תשרי|מר[ -]?חשוו?ן|חשוו?ן|כסלי?ו|טבת|שבט|אדר\s+(?:א|ב|ראשון|שני)(?![א-ת])' + $q + '?|אדר|ניסן|אייר|סיוו?ן|תמוז|(?:מנחם[ -])?אב|אלול'
-    foreach ($m in [regex]::Matches($text, "(?<![^\s(])ב?-?((?:[א-ת]${q}?){1,3})\s+(ב?)(?:חודש\s+)?(${months})(?:\s+(ה?${q}?ת[א-ת]{1,2}${q}[א-ת]))?(?![א-ת""])")) {
+    foreach ($m in [regex]::Matches($text, "(?<![^\s(])ב?-?((?:[א-ת]${q}?){1,3})\s+([בל]?)(?:חודש\s+)?(${months})(?:\s+(ה?${q}?ת[א-ת]{1,2}${q}[א-ת]))?(?![א-ת""])")) {
         $raw = $m.Groups[1].Value
         # Without quotes and without "ב" these could be ordinary words.
-        if ($raw -notmatch $q -and -not $m.Groups[2].Value) { continue }
-        $day = 0
-        $plain = $raw -replace $q, ''
-        for ($i = 1; $i -le 30; $i++) { if (((Format-HebrewNumber $i) -replace '[\u05F3\u05F4]', '') -eq $plain) { $day = $i } }
+        if ($raw -notmatch $q -and $m.Groups[2].Value -ne 'ב') { continue }
+        $day = ConvertFrom-HebrewDay $raw
         if ($day -eq 0) { continue }
         $name = $m.Groups[3].Value -replace $q, '' -replace '\s+', ' '
         $month = switch -Regex ($name) {
@@ -452,6 +465,39 @@ function Resolve-HebrewDate($found, [datetime]$from) {
         if ($null -ne $d -and ($found.Year -or $d -ge $from.Date)) { return $d }
     }
     return $null
+}
+
+# The day from which a repeating task counts. Normally the next such date. But a date that
+# does not exist every year (Adar I, the 30th) would then skip the years until it does,
+# so in that case the task counts from the last time the date existed.
+function Get-HebrewAnchor([string]$repeat, $past, $next, [datetime]$from) {
+    if ($null -eq $past) { return $next }
+    $probe = [pscustomobject]@{ Repeat = $repeat; Date = $past.ToString('yyyy-MM-dd'); HebrewAdar = 2; HebrewShort = 'last' }
+    if ($null -ne $next -and @(Get-HebrewDays $probe $from 1)[0] -eq $next) { return $next }
+    return $past
+}
+
+function Resolve-HebrewYearly($found, [datetime]$from) {
+    if ($found.Year) { return Resolve-HebrewDate $found $from }
+    $year = (Get-HebrewDate $from).Year
+    $past = $null; $next = $null
+    for ($y = $year; $null -eq $past -and $y -gt $year - 40; $y--) {
+        $d = ConvertFrom-HebrewDate $y $found.Month $found.Day
+        if ($null -ne $d -and $d -lt $from.Date) { $past = $d }
+    }
+    for ($y = $year; $null -eq $next -and $y -lt $year + 40; $y++) {
+        $d = ConvertFrom-HebrewDate $y $found.Month $found.Day
+        if ($null -ne $d -and $d -ge $from.Date) { $next = $d }
+    }
+    return Get-HebrewAnchor 'HebrewYearly' $past $next $from
+}
+
+function Resolve-HebrewMonthly([int]$day, [datetime]$from) {
+    $next = $from.Date
+    while ((Get-HebrewDate $next).Day -ne $day) { $next = $next.AddDays(1) }
+    $past = $from.Date.AddDays(-1)
+    while ((Get-HebrewDate $past).Day -ne $day) { $past = $past.AddDays(-1) }
+    return Get-HebrewAnchor 'HebrewMonthly' $past $next $from
 }
 
 # Assigning to a property that does not exist throws, so missing ones are added.
@@ -492,6 +538,7 @@ function Read-TaskFile([string]$path) {
         }
         $t.Completed = $comp
         $t.Date = Repair-Day ([string]$t.Date)
+        foreach ($name in 'Skipped', 'SnoozeDays') { $t.$name = @($t.$name | Where-Object { $_ } | ForEach-Object { Repair-Day ([string]$_) }) }
         $t
     }
 }
@@ -1265,7 +1312,7 @@ function Refresh-List {
     try {
         # The app stays open for days, so the date in the header follows the clock.
         $now = Get-Date
-        $he = New-Object System.Globalization.CultureInfo('he-IL')
+        $he = Get-HebrewCulture
         if ($script:HebrewOn) {
             $script:TopDate.Text = $now.ToString('dddd, ', $he) + (Format-HebrewDate $now) + ' · ' + $now.ToString('d בMMMM', $he)
             $script:TopDate.ToolTip = (Format-HebrewDate $now -Year) + "`nמהערב, אחרי השקיעה: " + (Format-HebrewDate $now.AddDays(1) -Year)
@@ -1673,6 +1720,8 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     }
 
     $onceDate = New-Object System.Windows.Controls.DatePicker
+    # Day before month, as it is written in Israel; the default is the American order.
+    $onceDate.Language = [System.Windows.Markup.XmlLanguage]::GetLanguage('he-IL')
     $onceDate.FontSize = 14
     $onceDate.Height = 38
     $onceDate.VerticalContentAlignment = 'Center'
@@ -1748,6 +1797,8 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     foreach ($x in $hebLabel, $hebRow, $hebNote, $adarLabel, $adarBox, $shortLabel, $shortBox) { $fieldsPanel.Children.Add($x) > $null }
 
     $script:HebSync = $false
+    $script:HebReading = $false
+    $script:HebMoved = $false
     function Add-HebrewItem($box, [string]$text, [int]$value, [int]$selected) {
         $item = New-Object System.Windows.Controls.ComboBoxItem
         $item.Content = $text
@@ -1777,11 +1828,18 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     function Read-HebrewRow {
         if ($script:HebSync -or @($hebBoxes | Where-Object { $null -eq $_.SelectedItem }).Count -gt 0) { return }
         $day = [int]$hebBoxes[0].SelectedItem.Tag; $month = [int]$hebBoxes[1].SelectedItem.Tag; $year = [int]$hebBoxes[2].SelectedItem.Tag
-        # Adar changes its name between regular and leap years.
-        if ((Get-HebrewMonthNumber $year $month) -eq 0) { $month = if ($month -eq 14) { 7 } else { 14 } }
-        $d = ConvertFrom-HebrewDate $year $month $day
-        if ($null -eq $d) { $d = ConvertFrom-HebrewDate $year $month 29 }
-        if ($null -ne $d) { $onceDate.SelectedDate = $d }
+        # Adar changes its name between regular and leap years. The choice below keeps which one it was.
+        if ((Get-HebrewMonthNumber $year $month) -eq 0) {
+            if ($month -eq 14) { $month = if ($adarBox.SelectedIndex -eq 0) { 6 } else { 7 } }
+            else { $adarBox.SelectedIndex = $month - 6; $month = 14 }
+        }
+        $script:HebReading = $true
+        try {
+            $d = ConvertFrom-HebrewDate $year $month $day
+            $script:HebMoved = $null -eq $d
+            if ($null -eq $d) { $d = ConvertFrom-HebrewDate $year $month 29 }
+            if ($null -ne $d) { $onceDate.SelectedDate = $d }
+        } finally { $script:HebReading = $false }
     }
     # Shows the choices only when they matter, and the next real days.
     function Update-HebrewNote {
@@ -1792,14 +1850,17 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
         $adarLabel.Visibility = $adar; $adarBox.Visibility = $adar
         $short = if ($on -and $h.Day -eq 30) { 'Visible' } else { 'Collapsed' }
         $shortLabel.Visibility = $short; $shortBox.Visibility = $short
-        $hebNote.Visibility = if ($on) { 'Visible' } else { 'Collapsed' }
+        $moved = $script:HebMoved -and $hebRow.Visibility -eq 'Visible'
+        $hebNote.Visibility = if ($on -or $moved) { 'Visible' } else { 'Collapsed' }
+        $hebNote.Text = if ($moved) { 'בחודש הזה באותה שנה אין ל׳, ולכן נבחר כ״ט. אם התאריך הוא ל׳, בחרו שנה שיש בה ל׳ בחודש.' } else { '' }
         if (-not $on) { return }
         $probe = [pscustomobject]@{ Repeat = $kind; Date = $onceDate.SelectedDate.ToString('yyyy-MM-dd'); HebrewAdar = $adarBox.SelectedIndex + 1; HebrewShort = @('last', 'next')[$shortBox.SelectedIndex] }
         $next = @(Get-HebrewDays $probe (Get-Date).Date 3)
-        $hebNote.Text = 'המועדים הבאים: ' + (($next | ForEach-Object { $_.ToString('d.M.yyyy') }) -join ', ') + "`nההתראה היא ביום עצמו. לתזכורת מהערב שלפניו, בחרו ""יום לפני""."
+        if ($moved) { $hebNote.Text += "`n" }
+        $hebNote.Text += 'המועדים הבאים: ' + (($next | ForEach-Object { $_.ToString('d.M.yyyy') }) -join ', ') + "`nההתראה היא ביום עצמו. לתזכורת מהערב שלפניו, בחרו ""יום לפני""."
         if ($adar -eq 'Visible' -or $short -eq 'Visible') { $hebNote.Text += "`nהמנהגים בזה שונים. בחרו לפי מנהגכם." }
     }
-    $onceDate.Add_SelectedDateChanged({ Update-HebrewRow })
+    $onceDate.Add_SelectedDateChanged({ if (-not $script:HebReading) { $script:HebMoved = $false }; Update-HebrewRow })
     foreach ($box in $hebBoxes) { $box.Add_SelectionChanged({ Read-HebrewRow }) }
     foreach ($box in $adarBox, $shortBox) { $box.Add_SelectionChanged({ Update-HebrewNote }) }
 
@@ -2125,15 +2186,22 @@ function ConvertFrom-QuickText([string]$text) {
 
     $hebrew = Find-HebrewDate $script:QuickRest
     $hebrewDay = $null
-    if ($null -ne $hebrew) {
-        $from = $today
-        if (($null -ne $ts -and $now -ge $today.Add($ts)) -or ($null -eq $ts -and $now.Hour -ge 9)) { $from = $today.AddDays(1) }
-        $hebrewDay = Resolve-HebrewDate $hebrew $from
-        if ($null -ne $hebrewDay) { [void](Take ([regex]::Escape($hebrew.Text))) }
+    $from = $today
+    if (($null -ne $ts -and $now -ge $today.Add($ts)) -or ($null -eq $ts -and $now.Hour -ge 9)) { $from = $today.AddDays(1) }
+    # "כל חודש בט״ו", "כל ט״ו בחודש": only with quotes, so ordinary words are not taken.
+    $letters = '((?=\S*["''\u05F3\u05F4\u201D\u2019])(?:[א-ת]["''\u05F3\u05F4\u201D\u2019]?){1,3})'
+    $monthDay = 0
+    if ($null -eq $hebrew) {
+        foreach ($pattern in ('(?<!\S)ב?כל\s+חודש(?:\s+עברי)?\s+ב-?' + $letters + '(?:\s+[בל]חודש)?(?!\S)'), ('(?<!\S)ב?כל\s+' + $letters + '\s+[בל]חודש(?:\s+ה?עברי)?(?!\S)')) {
+            $m = [regex]::Match($script:QuickRest, $pattern)
+            if ($m.Success) { $monthDay = ConvertFrom-HebrewDay $m.Groups[1].Value }
+            if ($monthDay -gt 0) { [void](Take $pattern); break }
+        }
     }
 
     $repeat = 'Once'; $days = @(); $every = 0; $date = $null
-    if ((Take '\bמתישהו\b').Success) { $repeat = 'Someday' }
+    if ($monthDay -gt 0) { $repeat = 'HebrewMonthly'; $hebrewDay = Resolve-HebrewMonthly $monthDay $from }
+    elseif ((Take '\bמתישהו\b').Success) { $repeat = 'Someday' }
     elseif (($m = Take ('\bב?כל\s+יום\s+' + $dayPattern)).Success) { $repeat = 'Weekly'; $days = @([array]::IndexOf($names, $m.Groups[1].Value)) }
     elseif ((Take '\bב?כל\s+שבת\b').Success) { $repeat = 'Weekly'; $days = @(6) }
     elseif ((Take '\bב?כל\s+יומיים\b').Success) { $repeat = 'Interval'; $every = 2 }
@@ -2144,9 +2212,17 @@ function ConvertFrom-QuickText([string]$text) {
     elseif ((Take '\bב?כל\s+חודש\b').Success) { $repeat = 'Monthly' }
     elseif ((Take '\bב?כל\s+שנה\b').Success) { $repeat = 'Yearly' }
 
-    if ($null -ne $hebrewDay -and @('Once', 'Monthly', 'Yearly', 'HebrewMonthly') -contains $repeat) {
+    if ($null -ne $hebrew -and @('Once', 'Monthly', 'Yearly', 'HebrewMonthly') -contains $repeat) {
+        $hebrewDay = if ($repeat -eq 'Yearly') { Resolve-HebrewYearly $hebrew $from } else { Resolve-HebrewDate $hebrew $from }
+        if ($null -ne $hebrewDay) {
+            [void](Take ([regex]::Escape($hebrew.Text)))
+            if ($repeat -eq 'Monthly') { $repeat = 'HebrewMonthly' } elseif ($repeat -eq 'Yearly') { $repeat = 'HebrewYearly' }
+        }
+    }
+    if ($null -ne $hebrewDay) {
         $date = $hebrewDay
-        if ($repeat -eq 'Monthly') { $repeat = 'HebrewMonthly' } elseif ($repeat -eq 'Yearly') { $repeat = 'HebrewYearly' }
+        # "יום שני כ״ה בכסלו": the weekday only repeats the date. One that does not fit stays visible.
+        if ($repeat -eq 'Once') { [void](Take ('\b[בל]?יום\s+' + $names[[int]$date.DayOfWeek] + '\b,?')) }
     }
     elseif ($repeat -ne 'Daily' -and $repeat -ne 'Someday' -and $days.Count -eq 0) {
         $dow = -1
@@ -2216,14 +2292,20 @@ function Get-QuickSummary([string]$text) {
     if (-not $text.Trim()) { return 'לדוגמה: שיחת טלפון מחר 09:30 #עבודה !' }
     $q = ConvertFrom-QuickText $text.Trim()
     $names = @('ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת')
+    $next = ''
+    if ($q.Repeat -like 'Hebrew*') {
+        $probe = [pscustomobject]@{ Repeat = $q.Repeat; Date = $q.Date; HebrewAdar = 2; HebrewShort = 'last' }
+        $first = @(Get-HebrewDays $probe (Get-Date).Date 1)
+        if ($first.Count -gt 0) { $next = ' (' + $first[0].ToString('d.M.yyyy') + ')' }
+    }
     $when = switch ($q.Repeat) {
         'Someday' { 'בלי תאריך' }
         'Daily' { 'כל יום' }
         'Weekly' { 'כל יום ' + $names[$q.Days[0]] }
         'Monthly' { 'כל חודש' }
         'Yearly' { 'כל שנה' }
-        'HebrewMonthly' { 'כל חודש עברי, ' + (Format-HebrewNumber (Get-HebrewDate (Get-TaskDate $q)).Day) }
-        'HebrewYearly' { 'כל שנה, ' + (Format-HebrewDate (Get-TaskDate $q)) }
+        'HebrewMonthly' { 'כל חודש עברי, ' + (Format-HebrewNumber (Get-HebrewDate (Get-TaskDate $q)).Day) + $next }
+        'HebrewYearly' { 'כל שנה, ' + (Format-HebrewDate (Get-TaskDate $q)) + $next }
         'Interval' { "כל $($q.Every) ימים" }
         default {
             if ($q.Date -eq (Get-TodayStr)) { 'היום' }
@@ -2969,7 +3051,7 @@ function Show-MonthDialog {
 function Update-MonthView {
     $box = $script:MonthBox
     $box.Children.Clear()
-    $he = New-Object System.Globalization.CultureInfo('he-IL')
+    $he = Get-HebrewCulture
     $nav = New-Object System.Windows.Controls.DockPanel
     # In a right-to-left panel "Left" is the visual right side; each arrow points outwards.
     foreach ($n in @(@('Left', -1, 0xE76C, 'החודש הקודם'), @('Right', 1, 0xE76B, 'החודש הבא'))) {
@@ -3092,7 +3174,7 @@ function Get-WeekStats {
 
 function Show-WeekDialog {
     $stats = Get-WeekStats
-    $he = New-Object System.Globalization.CultureInfo('he-IL')
+    $he = Get-HebrewCulture
     $box = New-Object System.Windows.Controls.StackPanel
     $done = [int]($stats.Days | Measure-Object Done -Sum).Sum
     $total = [int]($stats.Days | Measure-Object Total -Sum).Sum

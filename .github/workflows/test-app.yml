@@ -34,3 +34,14 @@ jobs:
         run: |
           ./tools/tests/run.ps1 -Body ${{ matrix.body }}
           exit $LASTEXITCODE
+      # .NET reads the calendar chosen in Windows when a process starts.
+      - name: Again with the Hebrew calendar set in Windows
+        if: always()
+        shell: powershell
+        run: |
+          Set-Culture he-IL
+          Set-ItemProperty 'HKCU:\Control Panel\International' -Name iCalendarType -Value '8'
+          $env:HEBREW_WINDOWS = '1'
+          powershell -NoProfile -Command "'today is written ' + (Get-Date).ToString('yyyy-MM-dd') + ' ' + (Get-Culture).DateTimeFormat.Calendar"
+          ./tools/tests/run.ps1 -Body ${{ matrix.body }}
+          exit $LASTEXITCODE
