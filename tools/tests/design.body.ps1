@@ -32,6 +32,36 @@ try {
 
     Check 'sound button is inside settings' ($null -ne $script:SoundBtn)
 
+    function Pump([int]$ms) {
+        $script:pf = New-Object System.Windows.Threading.DispatcherFrame
+        $script:pt = New-Object System.Windows.Threading.DispatcherTimer
+        $script:pt.Interval = [TimeSpan]::FromMilliseconds($ms)
+        $script:pt.Add_Tick({ $script:pt.Stop(); $script:pf.Continue = $false })
+        $script:pt.Start(); [System.Windows.Threading.Dispatcher]::PushFrame($script:pf)
+    }
+    $sp = $script:SettingsPopup
+    function Pages { (@('General', 'Alerts', 'View', 'Tools') | Where-Object { $sp.FindName("Settings$_").Visibility -eq 'Visible' }) -join ',' }
+    $script:SettingsBtn.IsChecked = $true; $script:SettingsBtn.RaiseEvent($click); Pump 300
+    Check 'settings: opens on the first tab' ($sp.IsOpen -and (Pages) -eq 'General' -and -not $script:SettingsBtn.IsHitTestVisible)
+    $size = $sp.Child.ActualHeight; $seen = @(); $same = $true; $cut = @()
+    foreach ($n in 'Alerts', 'View', 'Tools', 'General') {
+        $sp.FindName("Tab$n").IsChecked = $true; Pump 100
+        $seen += Pages
+        if ($sp.Child.ActualHeight -ne $size) { $same = $false }
+        if ($script:SettingsScroll.ComputedVerticalScrollBarVisibility -ne 'Collapsed') { $cut += $n }
+    }
+    Check "settings: one page at a time, one size ($size)" (($seen -join ' ') -eq 'Alerts View Tools General' -and $same)
+    Check 'settings: everything fits without scrolling' ($cut.Count -eq 0)
+    $before = $script:HebrewOn
+    $sw = $sp.FindName('HebrewCheck'); $sw.IsChecked = -not $before; $sw.RaiseEvent($click)
+    Check 'settings: switch still works' ($script:HebrewOn -ne $before); $sw.IsChecked = $before; $sw.RaiseEvent($click)
+    $sp.FindName('Scale130Btn').RaiseEvent($click); Pump 200
+    $screen = (Get-WorkArea ([System.Windows.Forms.Screen]::PrimaryScreen)).Height
+    Check "settings: the largest size fits the screen ($($sp.Child.RenderSize.Height * 1.3) of $screen)" ($sp.Child.RenderSize.Height * 1.3 -le $screen)
+    $sp.FindName('Scale100Btn').RaiseEvent($click); Pump 200
+    $sp.FindName('SettingsCloseBtn').RaiseEvent($click); Pump 200
+    Check 'settings: X closes and frees the button' (-not $sp.IsOpen -and -not $script:SettingsBtn.IsChecked -and $script:SettingsBtn.IsHitTestVisible)
+
     # The dialog blocks in a nested frame, so it is filled and saved from a timer.
     $script:Tasks = @()
     $script:t = New-Object System.Windows.Threading.DispatcherTimer

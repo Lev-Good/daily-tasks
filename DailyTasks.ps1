@@ -152,7 +152,7 @@ $script:InstallExitTimer = $null
 $script:UiErrorShown = $false
 $script:Tray = $null
 $script:App = $null
-$script:AppVersion = '1.8.0'
+$script:AppVersion = '1.8.1'
 $script:UpdateUrl = 'https://api.github.com/repos/Lev-Good/daily-tasks/releases/latest'
 $script:UpdateJob = $null
 $script:UpdateTimer = $null
@@ -4633,6 +4633,131 @@ $script:MainXaml = @'
         </Setter.Value>
       </Setter>
     </Style>
+    <!-- Settings: a whole row is the switch, with an optional small line under it (Tag). -->
+    <Style x:Key="SettingSwitchStyle" TargetType="CheckBox">
+      <Setter Property="Foreground" Value="@TEXT@"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="9" Padding="10,8" BorderThickness="1.5" BorderBrush="Transparent">
+              <Grid MinHeight="24">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel VerticalAlignment="Center">
+                  <ContentPresenter/>
+                  <TextBlock x:Name="sub" Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" FontSize="11" Foreground="@MUT@" TextWrapping="Wrap" Margin="0,1,0,0"/>
+                </StackPanel>
+                <Border x:Name="track" Grid.Column="1" Width="38" Height="22" CornerRadius="11" Margin="10,0,0,0" Background="@GHOST@" VerticalAlignment="Center" FlowDirection="LeftToRight">
+                  <Ellipse x:Name="knob" Width="16" Height="16" Fill="#FFFFFF" HorizontalAlignment="Right" Margin="3,0"/>
+                </Border>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="Tag" Value="{x:Null}"><Setter TargetName="sub" Property="Visibility" Value="Collapsed"/></Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="@HOVER2@"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="@ACCENT@"/></Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="track" Property="Background" Value="#4F46E5"/>
+                <Setter TargetName="knob" Property="HorizontalAlignment" Value="Left"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <!-- Settings: a row that opens something. Tag = its icon. -->
+    <Style x:Key="SettingRowStyle" TargetType="Button">
+      <Setter Property="Foreground" Value="@TEXT@"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="9" Padding="10,7" BorderThickness="1.5" BorderBrush="Transparent">
+              <Grid MinHeight="20">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="26"/>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" FontFamily="Segoe MDL2 Assets" FontSize="14" HorizontalAlignment="Left" VerticalAlignment="Center" Opacity="0.75"/>
+                <ContentPresenter Grid.Column="1" VerticalAlignment="Center"/>
+                <TextBlock Grid.Column="2" Text="&#xE76B;" FontFamily="Segoe MDL2 Assets" FontSize="10" Foreground="@MUT@" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="@HOVER2@"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="@ACCENT@"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <!-- Settings: a tab with an icon (Tag) above its name. -->
+    <Style x:Key="SettingTabStyle" TargetType="RadioButton">
+      <Setter Property="Foreground" Value="@MUT@"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="10" Padding="2,8,2,6" BorderThickness="1.5" BorderBrush="Transparent">
+              <StackPanel>
+                <TextBlock Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" FontFamily="Segoe MDL2 Assets" FontSize="17" FontWeight="Normal" HorizontalAlignment="Center"/>
+                <ContentPresenter HorizontalAlignment="Center" Margin="0,4,0,0"/>
+              </StackPanel>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="@HOVER@"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="@ACCENT@"/></Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="@TINT@"/>
+                <Setter Property="Foreground" Value="@ACCENT@"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="Slider">
+      <Setter Property="IsMoveToPointEnabled" Value="True"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Slider">
+            <Grid Height="24" Background="Transparent">
+              <Border Height="4" CornerRadius="2" Background="@GHOST@" VerticalAlignment="Center"/>
+              <Track x:Name="PART_Track">
+                <Track.DecreaseRepeatButton>
+                  <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
+                    <RepeatButton.Template>
+                      <ControlTemplate TargetType="RepeatButton">
+                        <Grid Background="Transparent"><Border Height="4" CornerRadius="2" Background="#4F46E5" VerticalAlignment="Center"/></Grid>
+                      </ControlTemplate>
+                    </RepeatButton.Template>
+                  </RepeatButton>
+                </Track.DecreaseRepeatButton>
+                <Track.Thumb>
+                  <Thumb Width="16" Height="16">
+                    <Thumb.Template>
+                      <ControlTemplate TargetType="Thumb"><Ellipse Fill="#FFFFFF" Stroke="#4F46E5" StrokeThickness="4"/></ControlTemplate>
+                    </Thumb.Template>
+                  </Thumb>
+                </Track.Thumb>
+                <Track.IncreaseRepeatButton>
+                  <RepeatButton Command="Slider.IncreaseLarge" Focusable="False" Opacity="0"/>
+                </Track.IncreaseRepeatButton>
+              </Track>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
   </Window.Resources>
 
   <Border CornerRadius="16" Background="@BG@" BorderBrush="@BORDER@" BorderThickness="1" Padding="0">
@@ -4850,70 +4975,118 @@ $script:MainXaml = @'
           <Button x:Name="GuideBtn" Grid.Column="1" Content="מדריך" FontSize="12.5" FontWeight="SemiBold" Foreground="@ACCENT@" Padding="10,6" Margin="8,0,0,0" Style="{StaticResource IconBtnStyle}" ToolTip="הסבר ודוגמאות בתוך התוכנה"/>
           <ToggleButton x:Name="SettingsBtn" Grid.Column="2" Content="&#xE713;" FontFamily="Segoe MDL2 Assets" Width="34" Height="30" Margin="8,0,0,0" FontSize="15" Padding="0" Background="@CARD@" Foreground="@TEXT2@" BorderThickness="0" Cursor="Hand" Style="{StaticResource ToggleBtnStyle}" ToolTip="הגדרות"/>
           <Popup x:Name="SettingsPopup" Grid.ColumnSpan="3" Placement="Bottom" AllowsTransparency="True" StaysOpen="False" IsOpen="False">
-            <Border Background="@CARD@" CornerRadius="12" BorderBrush="@BORDER@" BorderThickness="1" Padding="16,12" MinWidth="250" Margin="0,6,0,0">
-              <ScrollViewer x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto">
+            <Border Background="@CARD@" CornerRadius="16" BorderBrush="@BORDER@" BorderThickness="1" Padding="14,12,14,12" Width="324" Margin="0,6">
               <StackPanel>
-                <CheckBox x:Name="AutoStartCheck" Content="הפעלה עם ווינדוס" FontSize="12" Foreground="@TEXT2@" Margin="0,4,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
-                <CheckBox x:Name="StartMinCheck" Content="התחל ממוזער למגש" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
-                <CheckBox x:Name="FullscreenToastsCheck" Content="הצג הודעות גם במסך מלא" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
-                <CheckBox x:Name="HebrewCheck" Content="הצגת התאריך העברי" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
-                <CheckBox x:Name="HotkeyCheck" Content="הוספה מהירה מכל מקום (Ctrl+Alt+רווח)" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
-                <CheckBox x:Name="MorningCheck" Content="סיכום בוקר ב-08:00" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
-                <TextBlock Text="צליל ההתראה" FontSize="11.5" Margin="0,12,0,4" HorizontalAlignment="Right" FontWeight="SemiBold" Foreground="@MUT@"/>
+                <DockPanel Margin="4,0,0,8">
+                  <Button x:Name="SettingsCloseBtn" DockPanel.Dock="Right" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" Width="30" Height="30" FontSize="12" Padding="0" Style="{StaticResource IconBtnStyle}" ToolTip="סגירה (Esc)"/>
+                  <TextBlock Text="הגדרות" FontSize="17" FontWeight="Bold" Foreground="@TEXT@" VerticalAlignment="Center"/>
+                </DockPanel>
+                <UniformGrid Rows="1" Margin="0,0,0,10">
+                  <RadioButton x:Name="TabGeneral" GroupName="SettingsTabs" Tag="&#xE713;" Content="כללי" Style="{StaticResource SettingTabStyle}"/>
+                  <RadioButton x:Name="TabAlerts" GroupName="SettingsTabs" Tag="&#xEA8F;" Content="התראות" Style="{StaticResource SettingTabStyle}"/>
+                  <RadioButton x:Name="TabView" GroupName="SettingsTabs" Tag="&#xE790;" Content="תצוגה" Style="{StaticResource SettingTabStyle}"/>
+                  <RadioButton x:Name="TabTools" GroupName="SettingsTabs" Tag="&#xE90F;" Content="כלים" Style="{StaticResource SettingTabStyle}"/>
+                </UniformGrid>
+                <!-- Hidden pages keep their place, so the panel has one size for all tabs. -->
+                <ScrollViewer x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto">
                 <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <ComboBox x:Name="SoundPickCombo" FontSize="12" FlowDirection="RightToLeft" MinWidth="150" ToolTip="בחירת צליל ההתראה"/>
-                  <Button x:Name="SoundPreviewBtn" Grid.Column="1" Content="&#xE768;" FontFamily="Segoe MDL2 Assets" Width="28" Height="28" FontSize="13" Padding="0" Margin="6,0,0,0" Style="{StaticResource IconBtnStyle}" ToolTip="השמעת תצוגה מקדימה של הצליל"/>
+                  <StackPanel x:Name="SettingsGeneral" Visibility="Visible">
+                    <Border Background="@BG@" CornerRadius="12" Padding="4" Margin="0,0,0,0">
+                      <StackPanel>
+                        <CheckBox x:Name="AutoStartCheck" Content="הפעלה עם Windows" Style="{StaticResource SettingSwitchStyle}"/>
+                        <CheckBox x:Name="StartMinCheck" Content="פתיחה ממוזערת" Tag="התוכנה עולה ישר למגש המערכת" Style="{StaticResource SettingSwitchStyle}"/>
+                        <CheckBox x:Name="HotkeyCheck" Content="הוספה מהירה מכל מקום" Tag="Ctrl+Alt+רווח פותח שורת הוספה" Style="{StaticResource SettingSwitchStyle}"/>
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
+                  <StackPanel x:Name="SettingsAlerts" Visibility="Hidden">
+                    <Border Background="@BG@" CornerRadius="12" Padding="4" Margin="0,0,0,0">
+                      <StackPanel>
+                        <TextBlock Text="צליל ההתראה" FontSize="13" Foreground="@TEXT@" Margin="11,8,11,6"/>
+                        <Grid Margin="7,0,7,0">
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                          </Grid.ColumnDefinitions>
+                          <ComboBox x:Name="SoundPickCombo" FontSize="13" Height="34" ToolTip="בחירת צליל ההתראה"/>
+                          <Button x:Name="SoundPreviewBtn" Grid.Column="1" Content="&#xE768;" FontFamily="Segoe MDL2 Assets" Width="34" Height="34" FontSize="14" Padding="0" Margin="4,0,0,0" Foreground="@ACCENT@" Style="{StaticResource IconBtnStyle}" ToolTip="השמעת הצליל"/>
+                        </Grid>
+                        <Grid Margin="7,4,7,6">
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                          </Grid.ColumnDefinitions>
+                          <Button x:Name="SoundBtn" Content="&#xE767;" FontFamily="Segoe MDL2 Assets" Width="34" Height="34" FontSize="14" Padding="0" Style="{StaticResource IconBtnStyle}" ToolTip="צליל התראות: מופעל"/>
+                          <Slider x:Name="SoundVolumeSlider" Grid.Column="1" Minimum="0" Maximum="100" Value="70" VerticalAlignment="Center" Margin="6,0" ToolTip="עוצמת צליל ההתראה"/>
+                          <TextBlock x:Name="SoundVolumeLabel" FlowDirection="LeftToRight" Grid.Column="2" Text="70%" FontSize="12" Foreground="@MUT@" VerticalAlignment="Center" Width="36" TextAlignment="Center"/>
+                        </Grid>
+                      </StackPanel>
+                    </Border>
+                    <Border Background="@BG@" CornerRadius="12" Padding="4" Margin="0,8,0,0">
+                      <StackPanel>
+                        <CheckBox x:Name="FullscreenToastsCheck" Content="התראות גם במסך מלא" Tag="למשל בזמן סרט או מצגת" Style="{StaticResource SettingSwitchStyle}"/>
+                        <CheckBox x:Name="MorningCheck" Content="סיכום בוקר" Tag="הודעה אחת ב-08:00 עם משימות היום" Style="{StaticResource SettingSwitchStyle}"/>
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
+                  <StackPanel x:Name="SettingsView" Visibility="Hidden">
+                    <Border Background="@BG@" CornerRadius="12" Padding="4" Margin="0,0,0,0">
+                      <StackPanel>
+                        <TextBlock Text="ערכת צבעים" FontSize="13" Foreground="@TEXT@" Margin="11,8,11,6"/>
+                        <Border Background="@PILL@" CornerRadius="10" Padding="3" Margin="7,0,7,8">
+                          <UniformGrid Rows="1">
+                            <Button x:Name="ThemeAutoBtn" Content="אוטומטי" FontSize="12.5" Padding="2,6" Style="{StaticResource FilterStyle}" ToolTip="לפי הערכה של Windows"/>
+                            <Button x:Name="ThemeLightBtn" Content="בהיר" FontSize="12.5" Padding="2,6" Style="{StaticResource FilterStyle}"/>
+                            <Button x:Name="ThemeDarkBtn" Content="כהה" FontSize="12.5" Padding="2,6" Style="{StaticResource FilterStyle}"/>
+                          </UniformGrid>
+                        </Border>
+                        <TextBlock Text="גודל תצוגה" FontSize="13" Foreground="@TEXT@" Margin="11,8,11,6"/>
+                        <Border Background="@PILL@" CornerRadius="10" Padding="3" Margin="7,0,7,8">
+                          <UniformGrid Rows="1">
+                            <Button x:Name="Scale100Btn" Content="רגיל" FontSize="12.5" Padding="2,6" Style="{StaticResource FilterStyle}"/>
+                            <Button x:Name="Scale115Btn" Content="גדול" FontSize="12.5" Padding="2,6" Style="{StaticResource FilterStyle}"/>
+                            <Button x:Name="Scale130Btn" Content="גדול מאוד" FontSize="12.5" Padding="2,6" Style="{StaticResource FilterStyle}"/>
+                          </UniformGrid>
+                        </Border>
+                      </StackPanel>
+                    </Border>
+                    <Border Background="@BG@" CornerRadius="12" Padding="4" Margin="0,8,0,0">
+                      <StackPanel>
+                        <CheckBox x:Name="HebrewCheck" Content="תאריך עברי" Tag="בראש החלון, בלוח ובמשימות" Style="{StaticResource SettingSwitchStyle}"/>
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
+                  <StackPanel x:Name="SettingsTools" Visibility="Hidden">
+                    <Border Background="@BG@" CornerRadius="12" Padding="4" Margin="0,0,0,0">
+                      <StackPanel>
+                        <Button x:Name="WeekBtn" Tag="&#xE9D2;" Content="סיכום שבועי" Style="{StaticResource SettingRowStyle}"/>
+                        <Button x:Name="RestoreBtn" Tag="&#xE777;" Content="שחזור מגיבוי" ToolTip="גיבוי נשמר פעם ביום, לשבעת הימים האחרונים" Style="{StaticResource SettingRowStyle}"/>
+                        <Button x:Name="IcsImportBtn" Tag="&#xE896;" Content="ייבוא מיומן" ToolTip="ייבוא קובץ ICS" Style="{StaticResource SettingRowStyle}"/>
+                        <Button x:Name="IcsExportBtn" Tag="&#xE898;" Content="ייצוא ליומן" ToolTip="שמירה כקובץ ICS" Style="{StaticResource SettingRowStyle}"/>
+                        <Grid>
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                          </Grid.ColumnDefinitions>
+                          <Button x:Name="TodoistBtn" Tag="&#xE895;" Content="חיבור ל-Todoist" Style="{StaticResource SettingRowStyle}"/>
+                          <Button x:Name="TodoistOffBtn" Grid.Column="1" Content="ניתוק" FontSize="12.5" Padding="10,6" Style="{StaticResource IconBtnStyle}" Visibility="Collapsed"/>
+                        </Grid>
+                      </StackPanel>
+                    </Border>
+                    <Border Background="@BG@" CornerRadius="12" Padding="4" Margin="0,8,0,0">
+                      <StackPanel>
+                        <Button x:Name="DeleteAllBtn" Tag="&#xE74D;" Content="מחיקת כל המשימות" ToolTip="ההגדרות נשארות" Foreground="@LATE@" Style="{StaticResource SettingRowStyle}"/>
+                        <Button x:Name="ResetBtn" Tag="&#xE72C;" Content="איפוס התוכנה" ToolTip="מחיקת כל הנתונים וההגדרות" Foreground="@LATE@" Style="{StaticResource SettingRowStyle}"/>
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
                 </Grid>
-                <Grid Margin="0,8,0,0" FlowDirection="RightToLeft">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <Button x:Name="SoundBtn" Content="&#xE767;" FontFamily="Segoe MDL2 Assets" Width="28" Height="28" FontSize="13" Padding="0" Style="{StaticResource IconBtnStyle}" ToolTip="צליל התראות: מופעל"/>
-                  <Slider x:Name="SoundVolumeSlider" Grid.Column="1" Minimum="0" Maximum="100" Value="70" VerticalAlignment="Center" Margin="8,0" ToolTip="עוצמת צליל ההתראה"/>
-                  <TextBlock x:Name="SoundVolumeLabel" FlowDirection="LeftToRight" Grid.Column="2" Text="70%" FontSize="11" Foreground="@MUT@" VerticalAlignment="Center" MinWidth="32" TextAlignment="Right"/>
-                </Grid>
-                <TextBlock Text="ערכת צבעים" FontSize="11.5" Margin="0,12,0,4" HorizontalAlignment="Right" FontWeight="SemiBold" Foreground="@MUT@"/>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                  <Button x:Name="ThemeAutoBtn" Content="אוטומטי" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}" ToolTip="מתעדכן אוטומטית לפי ערכת Windows"/>
-                  <Button x:Name="ThemeLightBtn" Content="בהיר" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}"/>
-                  <Button x:Name="ThemeDarkBtn" Content="כהה" Padding="10,5" Style="{StaticResource FilterStyle}"/>
-                </StackPanel>
-                <TextBlock Text="גודל תצוגה" FontSize="11.5" Margin="0,12,0,4" HorizontalAlignment="Right" FontWeight="SemiBold" Foreground="@MUT@"/>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                  <Button x:Name="Scale100Btn" Content="רגיל" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}"/>
-                  <Button x:Name="Scale115Btn" Content="גדול" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}"/>
-                  <Button x:Name="Scale130Btn" Content="גדול מאוד" Padding="10,5" Style="{StaticResource FilterStyle}"/>
-                </StackPanel>
-                <TextBlock Text="יומן ושירותים" FontSize="11.5" Margin="0,12,0,4" HorizontalAlignment="Right" FontWeight="SemiBold" Foreground="@MUT@"/>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                  <Button x:Name="IcsImportBtn" Content="ייבוא מיומן" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}" ToolTip="ייבוא קובץ ICS"/>
-                  <Button x:Name="IcsExportBtn" Content="ייצוא ליומן" Padding="10,5" Style="{StaticResource FilterStyle}" ToolTip="שמירה כקובץ ICS"/>
-                </StackPanel>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
-                  <Button x:Name="WeekBtn" Content="סיכום שבועי" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}"/>
-                  <Button x:Name="RestoreBtn" Content="שחזור מגיבוי" Padding="10,5" Style="{StaticResource FilterStyle}" ToolTip="גיבוי נשמר פעם ביום, לשבעת הימים האחרונים"/>
-                </StackPanel>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
-                  <Button x:Name="TodoistBtn" Content="חיבור ל-Todoist" Padding="10,5" Style="{StaticResource FilterStyle}"/>
-                  <Button x:Name="TodoistOffBtn" Content="ניתוק" Padding="10,5" Margin="4,0,0,0" Style="{StaticResource FilterStyle}" Visibility="Collapsed"/>
-                </StackPanel>
-                <TextBlock Text="מחיקה" FontSize="11.5" Margin="0,12,0,4" HorizontalAlignment="Right" FontWeight="SemiBold" Foreground="@MUT@"/>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                  <Button x:Name="ResetBtn" Content="איפוס התוכנה" Padding="10,5" Margin="0,0,4,0" Foreground="@LATE@" Style="{StaticResource FilterStyle}" ToolTip="מחיקת כל הנתונים וההגדרות"/>
-                  <Button x:Name="DeleteAllBtn" Content="כל המשימות" Padding="10,5" Foreground="@LATE@" Style="{StaticResource FilterStyle}" ToolTip="מחיקת כל המשימות, בלי ההגדרות"/>
-                </StackPanel>
-                <Border Height="1" Background="@BORDER@" Margin="0,14,0,10"/>
-                <TextBlock HorizontalAlignment="Right" FlowDirection="RightToLeft" FontSize="11" Foreground="@MUT@">
+                </ScrollViewer>
+                <TextBlock HorizontalAlignment="Center" FontSize="11" Foreground="@MUT@" Margin="0,10,0,0">
                   <Run Text="נוצר על ידי "/><Hyperlink x:Name="CreditSiteLink" Foreground="@ACCENT@" Cursor="Hand">לב טוב דיגיטל</Hyperlink>
                 </TextBlock>
               </StackPanel>
-              </ScrollViewer>
             </Border>
           </Popup>
         </Grid>
@@ -5301,7 +5474,7 @@ function Set-Scale([int]$percent) {
     $old = $win.Content.LayoutTransform.Value.M11
     $win.Content.LayoutTransform = New-Object System.Windows.Media.ScaleTransform($k, $k)
     $script:SettingsPopup.Child.LayoutTransform = New-Object System.Windows.Media.ScaleTransform($k, $k)
-    $script:SettingsScroll.MaxHeight = [math]::Max(200, $area.Height / $k - 60)
+    $script:SettingsScroll.MaxHeight = [math]::Max(200, $area.Height / $k - 200)
     $bottom = $win.Top + $win.Height
     # Computed first: raising the minimum already resizes the window.
     $minW = 340 * $k
@@ -5460,7 +5633,25 @@ function Init-App {
         if ($script:SettingsBtn.IsChecked) { $script:SettingsPopup.IsOpen = $true }
         else { $script:SettingsPopup.IsOpen = $false }
     })
-    $script:SettingsPopup.Add_Closed({ $script:SettingsBtn.IsChecked = $false })
+    # While it is open the button ignores the mouse, or a click on it would close and reopen the panel.
+    $script:SettingsPopup.Add_Opened({ $script:SettingsBtn.IsHitTestVisible = $false })
+    $script:SettingsPopup.Add_Closed({
+        $script:SettingsBtn.IsChecked = $false
+        [void]$script:Window.Dispatcher.BeginInvoke([Action]{ $script:SettingsBtn.IsHitTestVisible = $true }, [System.Windows.Threading.DispatcherPriority]::Input)
+    })
+    $script:SettingsPopup.FindName('SettingsCloseBtn').Add_Click({ $script:SettingsPopup.IsOpen = $false })
+    $script:SettingsPopup.Child.Add_PreviewKeyDown({
+        param($s, $e)
+        if ($e.Key -eq 'Escape' -and -not $script:SoundPickCombo.IsDropDownOpen) { $script:SettingsPopup.IsOpen = $false; $e.Handled = $true }
+    })
+    foreach ($n in 'General', 'Alerts', 'View', 'Tools') {
+        $script:SettingsPopup.FindName("Tab$n").Add_Checked({
+            foreach ($x in 'General', 'Alerts', 'View', 'Tools') {
+                $script:SettingsPopup.FindName("Settings$x").Visibility = if ($this.Name -eq "Tab$x") { 'Visible' } else { 'Hidden' }
+            }
+            $script:SettingsScroll.ScrollToTop()
+        })
+    }
 
     $script:SearchBox.Text = ''
     $script:SearchBox.ToolTip = 'חיפוש בין המשימות לפי שם או תיאור'
@@ -5592,17 +5783,18 @@ function Init-App {
                 $map[$k].Background = Get-Brush '#4F46E5'
                 $map[$k].Foreground = Get-Brush '#FFFFFF'
             } else {
-                $map[$k].Background = Get-Brush $script:SurfaceCard
+                $map[$k].Background = [System.Windows.Media.Brushes]::Transparent
                 $map[$k].Foreground = Get-Brush '#374151'
             }
         }
     }
     $script:SettingsScroll = $script:SettingsPopup.FindName('SettingsScroll')
+    $script:SettingsPopup.FindName('TabGeneral').IsChecked = $true
     function Update-ScaleButtons {
         foreach ($n in 100, 115, 130) {
             $b = $script:SettingsPopup.FindName("Scale${n}Btn")
             $on = $n -eq $script:UiScale
-            $b.Background = Get-Brush $(if ($on) { '#4F46E5' } else { $script:SurfaceCard })
+            $b.Background = if ($on) { Get-Brush '#4F46E5' } else { [System.Windows.Media.Brushes]::Transparent }
             $b.Foreground = Get-Brush $(if ($on) { '#FFFFFF' } else { '#374151' })
         }
     }
