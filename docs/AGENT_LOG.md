@@ -11,7 +11,7 @@
 - `tools/tests/extras.body.ps1` and `guide.body.ps1`, run by `test-app.yml` on Windows.
 
 ### Status
-On the working branch; not merged or released.
+Merged to `main` and released as v1.7.0.
 
 ## 2026-12-28 — v1.6.0 (unreleased): features
 
