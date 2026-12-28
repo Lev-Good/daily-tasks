@@ -1,5 +1,17 @@
 # Agent Log
 
+## 2026-12-28 — v1.7.0: eleven additions
+
+### Done
+- Quick entry from anywhere (`DailyTasksHotkey`, Ctrl+Alt+Space), steps, skipping one day, categories, important tasks, tasks without a date (`Repeat='Someday'`), month view, weekly summary, morning summary, links, display size.
+- New task fields are filled in by `Add-MissingFields`: Steps, Skipped, Category, Important, Created, SnoozeDays.
+
+### Tests
+- `tools/tests/extras.body.ps1`, run by `test-app.yml` on Windows.
+
+### Status
+On the working branch; not merged or released.
+
 ## 2026-12-28 — v1.6.0 (unreleased): features
 
 ### Done
