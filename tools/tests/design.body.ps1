@@ -22,6 +22,14 @@ try {
     Check 'card menu: edit and delete' ($script:CardMenu.Items.Count -eq 2)
     $script:CardMenu.IsOpen = $false
 
+    $click = New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)
+    $script:PinBtn.RaiseEvent($click)
+    Check 'pin: window stays on top' ($script:Window.Topmost)
+    $script:Pinned = $false; Load-Settings
+    Check 'pin: choice is saved' ($script:Pinned)
+    $script:PinBtn.RaiseEvent($click)
+    Check 'pin: second click releases' (-not $script:Window.Topmost)
+
     Check 'sound button is inside settings' ($null -ne $script:SoundBtn)
 
     # The dialog blocks in a nested frame, so it is filled and saved from a timer.

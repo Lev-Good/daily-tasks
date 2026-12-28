@@ -54,6 +54,7 @@ $script:NotifyVolume = 70
 $script:NotifyPlayer = $null
 $script:NotifyPlaying = $false
 $script:StartMinimized = $false
+$script:Pinned = $false
 $script:ShowToastsFullscreen = $false
 $script:Filter = 'today'
 $script:ThemeMode = 'auto'
@@ -89,7 +90,7 @@ $script:InstallExitTimer = $null
 $script:UiErrorShown = $false
 $script:Tray = $null
 $script:App = $null
-$script:AppVersion = '1.5.1'
+$script:AppVersion = '1.5.2'
 $script:UpdateUrl = 'https://api.github.com/repos/Lev-Good/daily-tasks/releases/latest'
 $script:UpdateJob = $null
 $script:UpdateTimer = $null
@@ -273,6 +274,7 @@ function Load-Settings {
             $s = Get-Content -LiteralPath $script:SettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($null -ne $s -and $null -ne $s.Sound) { $script:SoundEnabled = [bool]$s.Sound }
             if ($null -ne $s -and $null -ne $s.StartMinimized) { $script:StartMinimized = [bool]$s.StartMinimized }
+            if ($null -ne $s -and $null -ne $s.Pinned) { $script:Pinned = [bool]$s.Pinned }
             if ($null -ne $s -and $null -ne $s.ShowToastsFullscreen) { $script:ShowToastsFullscreen = [bool]$s.ShowToastsFullscreen }
             if ($null -ne $s -and $null -ne $s.Theme) { $script:ThemeMode = [string]$s.Theme }
             if ($null -ne $s -and $null -ne $s.NotifySound) { $script:NotifySound = [string]$s.NotifySound }
@@ -313,7 +315,7 @@ function Import-Snoozed($list) {
 
 function Save-Settings {
     try {
-        $s = [pscustomobject]@{ Sound = [bool]$script:SoundEnabled; NotifySound = [string]$script:NotifySound; NotifyVolume = [int]$script:NotifyVolume; StartMinimized = [bool]$script:StartMinimized; ShowToastsFullscreen = [bool]$script:ShowToastsFullscreen; Theme = [string]$script:ThemeMode; SampleAdded = [bool]$script:SampleAdded; TodoistToken = [string]$script:TodoistToken; TodoistPendingClose = @($script:TodoistPendingClose); TodoistPendingReopen = @($script:TodoistPendingReopen); TodoistHidden = @($script:TodoistHidden); Snoozed = @(Export-Snoozed) }
+        $s = [pscustomobject]@{ Sound = [bool]$script:SoundEnabled; NotifySound = [string]$script:NotifySound; NotifyVolume = [int]$script:NotifyVolume; StartMinimized = [bool]$script:StartMinimized; ShowToastsFullscreen = [bool]$script:ShowToastsFullscreen; Theme = [string]$script:ThemeMode; SampleAdded = [bool]$script:SampleAdded; TodoistToken = [string]$script:TodoistToken; TodoistPendingClose = @($script:TodoistPendingClose); TodoistPendingReopen = @($script:TodoistPendingReopen); TodoistHidden = @($script:TodoistHidden); Snoozed = @(Export-Snoozed); Pinned = [bool]$script:Pinned }
         $json = $s | ConvertTo-Json
         $tmp = $script:SettingsFile + '.tmp'
         [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
@@ -659,6 +661,20 @@ function Get-TaskScrollViewer {
 }
 
 # Draws the progress ring clockwise from 12 o'clock (62x62 box, stroke 7).
+# Pinned = the window stays above other programs' windows.
+function Update-PinButton {
+    $script:Window.Topmost = [bool]$script:Pinned
+    if ($script:Pinned) {
+        $script:PinBtn.Content = [string][char]0xE840
+        $script:PinBtn.Foreground = Get-Brush $script:ThemeTokens['ACCENT']
+        $script:PinBtn.ToolTip = 'ביטול הנעיצה'
+    } else {
+        $script:PinBtn.Content = [string][char]0xE718
+        $script:PinBtn.Foreground = Get-Brush $script:ThemeTokens['TEXT2']
+        $script:PinBtn.ToolTip = 'נעיצה: החלון יישאר מעל חלונות אחרים'
+    }
+}
+
 function Set-RingValue([double]$pct) {
     if ($null -eq $script:HeroArc) { return }
     if ($pct -le 0) { $script:HeroArc.Data = $null; return }
@@ -3155,6 +3171,7 @@ $script:MainXaml = @'
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
           <Button x:Name="SearchToggleBtn" Content="&#xE721;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="14" Style="{StaticResource IconBtnStyle}" ToolTip="חיפוש במשימות (Ctrl+F)"/>
+          <Button x:Name="PinBtn" Content="&#xE718;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="13" Style="{StaticResource IconBtnStyle}"/>
           <Button x:Name="MinBtn" Content="&#xE921;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="12" Style="{StaticResource IconBtnStyle}" ToolTip="מזעור"/>
           <Button x:Name="CloseBtn" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="12" Style="{StaticResource IconBtnStyle}" ToolTip="סגירה למגש"/>
         </StackPanel>
@@ -3552,6 +3569,7 @@ function Init-App {
     $script:SettingsPopup = $win.FindName('SettingsPopup')
     $script:SoundBtn = $script:SettingsPopup.FindName('SoundBtn')
     $minBtn = $win.FindName('MinBtn')
+    $script:PinBtn = $win.FindName('PinBtn')
     $closeBtn = $win.FindName('CloseBtn')
     $script:AppIconImg = $win.FindName('AppIconImg')
 
@@ -3597,6 +3615,12 @@ function Init-App {
         Save-Settings
     })
     $minBtn.Add_Click({ $script:Window.WindowState = 'Minimized' })
+    Update-PinButton
+    $script:PinBtn.Add_Click({
+        $script:Pinned = -not $script:Pinned
+        Update-PinButton
+        Save-Settings
+    })
     $closeBtn.Add_Click({ $script:Window.Hide() })
     function Open-DetailedDialog {
         $text = $script:QuickBox.Text.Trim()
