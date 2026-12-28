@@ -56,6 +56,39 @@ try {
     Check 'toast row: task is marked done' ((Find-TaskById $row.DataContext.Id).Completed.Count -eq 1)
     Check 'toast row: tick is shown' ([int][char]$row.Content.Children[0].Text -eq 0xE930)
     CloseAll
+
+    # --- what counts as fullscreen
+    $global:FakeNow = $d.AddDays(5).AddHours(12)
+    $shell = [DailyTasksFullscreen]::GetShellWindow()
+    if ($shell -ne [IntPtr]::Zero) {
+        $r = New-Object DailyTasksFullscreen+RECT
+        [void][DailyTasksFullscreen]::GetWindowRect($shell, [ref]$r)
+        Write-Host "desktop rect: $($r.Left),$($r.Top),$($r.Right),$($r.Bottom); screen: $([System.Windows.Forms.Screen]::FromHandle($shell).Bounds)"
+        Check 'fullscreen: the desktop does not count' (-not (Test-FullscreenWindow $shell))
+    } else { Write-Host 'SKIP  no shell window on this machine' }
+    function Probe($style) {
+        $w = New-Object System.Windows.Window
+        $w.WindowStyle = $style; $w.ResizeMode = 'NoResize'; $w.WindowState = 'Maximized'
+        $w.Show()
+        $h = (New-Object System.Windows.Interop.WindowInteropHelper($w)).Handle
+        $res = Test-FullscreenWindow $h
+        $w.Close()
+        return $res
+    }
+    Check 'fullscreen: a borderless full screen window counts' (Probe 'None')
+    Check 'fullscreen: a maximized window with a title bar does not' (-not (Probe 'SingleBorderWindow'))
+
+    # --- a notification held back by fullscreen comes back
+    $script:Tasks = @((T 'f' '09:00' 0)); $script:NotifiedIds = @{}; $script:Snoozed = @{}
+    $script:ShowToastsFullscreen = $false
+    function Test-FullscreenActive { $global:Busy }
+    $global:Busy = $true
+    At ($d.AddDays(6).AddHours(9).AddSeconds(30))
+    Check 'deferred: nothing shown during fullscreen' ($script:OpenToasts.Count -eq 0)
+    $global:Busy = $false
+    At ($d.AddDays(6).AddHours(9).AddMinutes(5))
+    Check 'deferred: shown after fullscreen ends' ($script:OpenToasts.Count -eq 1)
+    CloseAll
 } catch {
     Write-Host "FAIL  test crashed: $($_.Exception.Message) $($_.ScriptStackTrace)"; $script:fails++
 }

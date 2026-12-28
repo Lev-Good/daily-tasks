@@ -18,6 +18,9 @@ using System.Runtime.InteropServices;
 public static class DailyTasksFullscreen {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
+    [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder name, int max);
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 }
 "@ -ErrorAction Stop
@@ -74,6 +77,7 @@ $script:MissedShown = $false
 $script:Tasks = @()
 $script:Snoozed = @{}
 $script:OpenToasts = @()
+$script:DeferredToasts = @()
 $script:DlgOverlay = $null
 $script:DlgContent = $null
 $script:DlgMsgContent = $null
@@ -1638,29 +1642,54 @@ function Reposition-Toasts {
 
 # A fullscreen window is defined as the foreground window covering the entire
 # bounds of its screen (video players, games, presentations, etc.).
-function Test-FullscreenActive {
+# True only for a window that really takes over its screen (video, game, slideshow).
+function Test-FullscreenWindow([IntPtr]$h) {
     try {
-        $h = [DailyTasksFullscreen]::GetForegroundWindow()
         if ($h -eq [IntPtr]::Zero) { return $false }
+        # The desktop and the taskbar cover the screen but hide nothing.
+        $name = New-Object System.Text.StringBuilder 256
+        [void][DailyTasksFullscreen]::GetClassName($h, $name, $name.Capacity)
+        if (@('Progman', 'WorkerW', 'Shell_TrayWnd') -contains $name.ToString()) { return $false }
+        # A window with a title bar is merely maximized (GWL_STYLE, WS_CAPTION).
+        if (([DailyTasksFullscreen]::GetWindowLong($h, -16) -band 0x00C00000) -eq 0x00C00000) { return $false }
         $r = New-Object DailyTasksFullscreen+RECT
         [void][DailyTasksFullscreen]::GetWindowRect($h, [ref]$r)
-        $scr = [System.Windows.Forms.Screen]::FromHandle([IntPtr]$h)
-        if ($null -eq $scr) { return $false }
-        $b = $scr.Bounds
+        $b = [System.Windows.Forms.Screen]::FromHandle($h).Bounds
         return ($r.Left -le $b.Left -and $r.Top -le $b.Top -and $r.Right -ge $b.Right -and $r.Bottom -ge $b.Bottom)
     } catch {
         return $false
     }
 }
 
+function Test-FullscreenActive {
+    try { return (Test-FullscreenWindow ([DailyTasksFullscreen]::GetForegroundWindow())) } catch { return $false }
+}
+
 function Show-Toast($win) {
     if (-not $script:ShowToastsFullscreen -and (Test-FullscreenActive)) {
-        Write-Log 'Show-Toast: fullscreen app active, notification suppressed'
+        # Held back, not dropped: On-Tick shows it once the screen is free.
+        Write-Log 'Show-Toast: fullscreen app active, notification postponed'
+        $script:DeferredToasts += $win.Tag
         try { if ($win.IsVisible) { $win.Close() } } catch {}
         return
     }
     $script:OpenToasts += $win
     $null = $win.Show()
+}
+
+function Show-DeferredToasts {
+    if ($script:DeferredToasts.Count -eq 0) { return }
+    if (-not $script:ShowToastsFullscreen -and (Test-FullscreenActive)) { return }
+    $held = @($script:DeferredToasts)
+    $script:DeferredToasts = @()
+    foreach ($data in $held) {
+        $open = @($data.TaskIds | Where-Object { $t = Find-TaskById $_; $null -ne $t -and -not $t.Completed.ContainsKey($data.Day) })
+        if ($open.Count -eq 0) { continue }
+        $win = Build-ToastWindow $data
+        $win.Tag = $data
+        Show-Toast $win
+        if ($script:SoundEnabled) { Play-TaskSound }
+    }
 }
 
 function Close-Toast($win) {
@@ -1807,6 +1836,7 @@ function Handle-RowDone($rb) {
 function On-Tick {
     if ($script:Exiting) { return }
     try {
+        Show-DeferredToasts
         $now = Get-Date
         $today = Get-TodayStr
         $cut = $now.AddMinutes(-0.5)
