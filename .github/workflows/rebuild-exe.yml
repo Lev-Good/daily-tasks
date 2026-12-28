@@ -1,0 +1,24 @@
+name: Rebuild tracked launcher (temporary)
+on:
+  push:
+    branches: ['claude/pin']
+permissions:
+  contents: write
+jobs:
+  build:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: |
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+          $sma = [System.Management.Automation.PSObject].Assembly.Location
+          & $csc /nologo /target:winexe /optimize+ /codepage:65001 /win32icon:DailyTasks.ico /win32manifest:app.manifest "/r:$sma" /out:DailyTasks.exe Launcher.cs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - shell: bash
+        run: |
+          git config user.name github-actions
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git commit -m "Rebuild DailyTasks.exe for 1.5.2" DailyTasks.exe
+          git push
