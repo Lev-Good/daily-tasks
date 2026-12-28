@@ -1,6 +1,18 @@
 # Agent Log
 
-## 2026-12-28 — v1.5.3 (unreleased): bug review
+## 2026-12-28 — v1.6.0 (unreleased): features
+
+### Done
+- Overdue carry-over (30 days), undo instead of a delete prompt, daily backups with restore, Hebrew free-text entry, notes field, monthly / yearly / every-N-days schedules, hour and day reminders, longer snoozes, live theme (`DynamicResource`), SHA-256 check of the downloaded installer.
+- `Test-TaskOnDate` is the single place that decides which days a task belongs to.
+- The tracked `DailyTasks.exe` still carries 1.5.3 metadata; the release workflow rebuilds it.
+
+### Tests
+- CI on Windows: new `features` body; screens reviewed from rendered images. A real update download was not exercised.
+
+---
+
+## 2026-12-28 — v1.6.0 (unreleased): bug review
 
 ### Done
 - `DailyTasks.ps1`: safe load of tasks.json (missing fields, backup of a damaged file), pixel-to-DIP conversion for window positions, completion of one-time tasks (`Test-TaskDone`), midnight and invalid-time handling, nested dialog frames, manual update check feedback, streak. Full list in CHANGELOG.
