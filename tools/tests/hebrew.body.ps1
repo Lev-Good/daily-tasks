@@ -24,7 +24,7 @@ function During([scriptblock]$open, [scriptblock]$act) {
     $script:dt.Start(); & $open
 }
 function Dates($t, $count) { (@(Get-HebrewDays $t (Get-Date).Date $count) | ForEach-Object { $_.ToString('yyyy-MM-dd') }) -join ' ' }
-function H($repeat, $date, $adar = 2, $short = 'last') { $t = T 'h' '18:00' $repeat $date; $t.HebrewAdar = $adar; $t.HebrewShort = $short; $t }
+function HT($repeat, $date, $adar = 2, $short = 'last') { $t = T 'h' '18:00' $repeat $date; $t.HebrewAdar = $adar; $t.HebrewShort = $short; $t }
 function Quick($text) { $q = ConvertFrom-QuickText $text; "$($q.Title)|$($q.Repeat)|$($q.Date)|$($q.Time)" }
 try {
     $script:SoundEnabled = $false
@@ -42,16 +42,16 @@ try {
     Check 'hebrew: text of a day' ((Format-HebrewDate ([datetime]'2026-03-03') -Year) -eq 'י״ד באדר תשפ״ו' -and (Format-HebrewDate ([datetime]'2027-03-16')) -eq 'ז׳ באדר ב׳')
     Check 'hebrew: out of range is empty, not an error' ((Format-HebrewDate ([datetime]'1500-01-01')) -eq '' -and $null -eq (Get-HebrewDate $null))
 
-    Check 'yearly: Adar, second month in a leap year' ((Dates (H 'HebrewYearly' '2026-02-24') 5) -eq '2027-03-16 2028-03-05 2029-02-22 2030-03-12 2031-03-02')
-    Check 'yearly: Adar, first month' ((Dates (H 'HebrewYearly' '2026-02-24' 1) 5) -eq '2027-02-14 2028-03-05 2029-02-22 2030-02-10 2031-03-02')
-    Check 'yearly: Adar, both months' ((Dates (H 'HebrewYearly' '2026-02-24' 3) 4) -eq '2027-02-14 2027-03-16 2028-03-05 2029-02-22')
-    Check 'yearly: Adar II in regular years is Adar' ((Dates (H 'HebrewYearly' '2024-03-17') 3) -eq '2027-03-16 2028-03-05 2029-02-22')
-    Check 'yearly: Adar I in regular years is Adar' ((Dates (H 'HebrewYearly' '2024-02-16') 3) -eq '2027-02-14 2028-03-05 2029-02-22')
-    Check 'yearly: 30 Heshvan, last day' ((Dates (H 'HebrewYearly' '2026-11-10') 5) -eq '2026-11-10 2027-11-30 2028-11-18 2029-11-07 2030-11-26')
-    Check 'yearly: 30 Heshvan, next day' ((Dates (H 'HebrewYearly' '2026-11-10' 2 'next') 5) -eq '2026-11-10 2027-11-30 2028-11-19 2029-11-08 2030-11-26')
-    Check 'yearly: nothing before its first day' (-not (Test-TaskOnDate (H 'HebrewYearly' '2027-12-24') ([datetime]'2026-12-05')))
-    Check 'monthly: 15th' ((Dates (H 'HebrewMonthly' '2026-02-02') 3) -eq '2026-03-04 2026-04-02 2026-05-02')
-    $m = @((Dates (H 'HebrewMonthly' '2026-02-17') 12) -split ' '); $m2 = @((Dates (H 'HebrewMonthly' '2026-02-17' 2 'next') 12) -split ' ')
+    Check 'yearly: Adar, second month in a leap year' ((Dates (HT 'HebrewYearly' '2026-02-24') 5) -eq '2027-03-16 2028-03-05 2029-02-22 2030-03-12 2031-03-02')
+    Check 'yearly: Adar, first month' ((Dates (HT 'HebrewYearly' '2026-02-24' 1) 5) -eq '2027-02-14 2028-03-05 2029-02-22 2030-02-10 2031-03-02')
+    Check 'yearly: Adar, both months' ((Dates (HT 'HebrewYearly' '2026-02-24' 3) 4) -eq '2027-02-14 2027-03-16 2028-03-05 2029-02-22')
+    Check 'yearly: Adar II in regular years is Adar' ((Dates (HT 'HebrewYearly' '2024-03-17') 3) -eq '2027-03-16 2028-03-05 2029-02-22')
+    Check 'yearly: Adar I in regular years is Adar' ((Dates (HT 'HebrewYearly' '2024-02-16') 3) -eq '2027-02-14 2028-03-05 2029-02-22')
+    Check 'yearly: 30 Heshvan, last day' ((Dates (HT 'HebrewYearly' '2026-11-10') 5) -eq '2026-11-10 2027-11-30 2028-11-18 2029-11-07 2030-11-26')
+    Check 'yearly: 30 Heshvan, next day' ((Dates (HT 'HebrewYearly' '2026-11-10' 2 'next') 5) -eq '2026-11-10 2027-11-30 2028-11-19 2029-11-08 2030-11-26')
+    Check 'yearly: nothing before its first day' (-not (Test-TaskOnDate (HT 'HebrewYearly' '2027-12-24') ([datetime]'2026-12-05')))
+    Check 'monthly: 15th' ((Dates (HT 'HebrewMonthly' '2026-02-02') 3) -eq '2026-03-04 2026-04-02 2026-05-02')
+    $m = @((Dates (HT 'HebrewMonthly' '2026-02-17') 12) -split ' '); $m2 = @((Dates (HT 'HebrewMonthly' '2026-02-17' 2 'next') 12) -split ' ')
     Check 'monthly: 30th, once in every month' ($m.Count -eq 12 -and $m2.Count -eq 12 -and $m -contains '2026-04-17' -and $m2 -contains '2026-04-17' -and $m[0] -eq '2026-03-18' -and $m2[0] -eq '2026-03-19')
 
     # Fake today: 14 Adar 5786.
@@ -68,13 +68,13 @@ try {
     Check 'quick: summary line' ((Get-QuickSummary 'אזכרה כל שנה ז׳ באדר 10:00') -eq 'אזכרה · כל שנה, ז׳ באדר ב׳ 10:00')
 
     # Screens
-    $script:Tasks = @((H 'HebrewYearly' '2025-03-14')); $script:Filter = 'today'; Refresh-List
+    $script:Tasks = @((HT 'HebrewYearly' '2025-03-14')); $script:Filter = 'today'; Refresh-List
     Check 'list: yearly task shows on its Hebrew day' (@($script:TaskList.ItemsSource).Count -eq 1 -and @($script:TaskList.ItemsSource)[0].SubText -eq 'כל שנה, י״ד באדר')
     Check 'header: both dates' ($script:TopDate.Text -like '*י״ד באדר · 3*' -and $script:TopDate.ToolTip -like '*ט״ו באדר*')
     $script:HebrewOn = $false; Refresh-List
     Check 'header: can be switched off' ($script:TopDate.Text -notlike '*אדר*'); $script:HebrewOn = $true
 
-    $script:Tasks = @((H 'HebrewYearly' '2026-02-24'))
+    $script:Tasks = @((HT 'HebrewYearly' '2026-02-24'))
     $script:seen = @{}
     During { Show-TaskDialog $script:Tasks[0] } {
         $script:seen.Row = ($hebBoxes | ForEach-Object { $_.SelectedItem.Content }) -join ' '
@@ -105,13 +105,13 @@ try {
     Check 'month view: Hebrew title and day' ($script:cells -like '*אדר-ניסן תשפ״ו|*י״ד באדר תשפ״ו')
 
     # Reminder
-    $script:NotifiedIds = @{}; $script:Tasks = @((H 'HebrewYearly' '2025-03-14')); $script:Tasks[0].Time = '13:00'; $script:Tasks[0].Notify = $true
+    $script:NotifiedIds = @{}; $script:Tasks = @((HT 'HebrewYearly' '2025-03-14')); $script:Tasks[0].Time = '13:00'; $script:Tasks[0].Notify = $true
     $global:FakeNow = [datetime]'2026-03-03T13:00:20'; On-Tick
     Check 'reminder: comes on the Hebrew day' ($script:OpenToasts.Count -eq 1); foreach ($w in @($script:OpenToasts)) { Close-Toast $w }
     $global:FakeNow = [datetime]'2026-03-03T12:00:00'
 
     # Calendar files
-    $script:Tasks = @((H 'HebrewYearly' '2026-02-24' 3))
+    $script:Tasks = @((HT 'HebrewYearly' '2026-02-24' 3))
     $ics = Export-IcsText
     Check 'ics: ten real days' (([regex]::Matches($ics, 'BEGIN:VEVENT')).Count -eq 10 -and $ics -match 'DTSTART:20270316T180000')
     $again = Import-IcsText $ics
