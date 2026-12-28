@@ -91,6 +91,8 @@ $script:MorningDay = ''
 $script:UiScale = 100
 $script:CatFilter = ''
 $script:LastShown = @{}
+$script:TourStep = -1
+$script:TourPending = $false
 $script:ShowToastsFullscreen = $false
 $script:Filter = 'today'
 $script:ThemeMode = 'auto'
@@ -479,6 +481,7 @@ function Ensure-FirstRunSample {
             Completed = @{}
         }
         $script:SampleAdded = $true
+        $script:TourPending = $true
         Save-Tasks
         Save-Settings
         Write-Log 'First-run sample task added'
@@ -889,6 +892,7 @@ function New-TaskView($t, $today, [bool]$isToday) {
         Description = $t.Description
         Time = $t.Time
         TimeDisplay = if ($t.Repeat -eq 'Someday') { '' } else { $t.Time }
+        Practice = [bool]$t.Practice
         Important = [bool]$t.Important
         ImportantText = if ($t.Important) { 'חשוב' + [string][char]0xA0 + [char]0xA0 } else { '' }
         CatText = [string]$t.Category
@@ -1749,6 +1753,7 @@ function Add-TaskFromText([string]$text) {
         Completed = @{}
     }
     Add-MissingFields $t
+    if ($script:TourStep -ge 0 -and (Test-TourExample $text)) { $t | Add-Member -NotePropertyName Practice -NotePropertyValue $true }
     Skip-PastOccurrence $t
     $script:Tasks += $t
     Save-Tasks
@@ -4074,7 +4079,7 @@ $script:MainXaml = @'
           </Border>
           <TextBlock Text="משימות יומיות" FontSize="18" FontWeight="Bold" Foreground="@TEXT@" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
         </StackPanel>
-        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+        <StackPanel x:Name="HeaderBtns" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
           <Button x:Name="SearchToggleBtn" Content="&#xE721;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="14" Style="{StaticResource IconBtnStyle}" ToolTip="חיפוש במשימות (Ctrl+F)"/>
           <Button x:Name="MonthBtn" Content="&#xE787;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="13" Style="{StaticResource IconBtnStyle}" ToolTip="לוח חודשי"/>
           <Button x:Name="PinBtn" Content="&#xE718;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="13" Style="{StaticResource IconBtnStyle}"/>
@@ -4107,7 +4112,7 @@ $script:MainXaml = @'
         </Grid>
       </Border>
 
-      <Border Grid.Row="2" Margin="16,0,16,10" CornerRadius="13" Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" Padding="6">
+      <Border x:Name="QuickArea" Grid.Row="2" Margin="16,0,16,10" CornerRadius="13" Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" Padding="6">
         <Grid>
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*"/>
@@ -4130,7 +4135,7 @@ $script:MainXaml = @'
       </Border>
 
       <StackPanel Grid.Row="3" Margin="16,0,16,8">
-        <Border Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="11" Padding="3">
+        <Border x:Name="FilterBar" Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="11" Padding="3">
           <UniformGrid Columns="5">
             <Button x:Name="FiltToday" Content="היום" Style="{StaticResource FilterStyle}" Padding="2,6"/>
             <Button x:Name="FiltTomorrow" Content="מחר" Style="{StaticResource FilterStyle}" Padding="2,6"/>
@@ -4258,10 +4263,12 @@ $script:MainXaml = @'
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*"/>
             <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
           <TextBlock x:Name="TrayHint" Text="פועלת ברקע במגש המערכת" FontSize="11" Foreground="@MUT@" TextWrapping="Wrap" VerticalAlignment="Center"/>
-          <ToggleButton x:Name="SettingsBtn" Grid.Column="1" Content="&#xE713;" FontFamily="Segoe MDL2 Assets" Width="34" Height="30" Margin="8,0,0,0" FontSize="15" Padding="0" Background="@CARD@" Foreground="@TEXT2@" BorderThickness="0" Cursor="Hand" Style="{StaticResource ToggleBtnStyle}" ToolTip="הגדרות"/>
-          <Popup x:Name="SettingsPopup" Grid.ColumnSpan="2" Placement="Bottom" AllowsTransparency="True" StaysOpen="False" IsOpen="False">
+          <Button x:Name="GuideBtn" Grid.Column="1" Content="מדריך" FontSize="12.5" FontWeight="SemiBold" Foreground="@ACCENT@" Padding="10,6" Margin="8,0,0,0" Style="{StaticResource IconBtnStyle}" ToolTip="הסבר ודוגמאות בתוך התוכנה"/>
+          <ToggleButton x:Name="SettingsBtn" Grid.Column="2" Content="&#xE713;" FontFamily="Segoe MDL2 Assets" Width="34" Height="30" Margin="8,0,0,0" FontSize="15" Padding="0" Background="@CARD@" Foreground="@TEXT2@" BorderThickness="0" Cursor="Hand" Style="{StaticResource ToggleBtnStyle}" ToolTip="הגדרות"/>
+          <Popup x:Name="SettingsPopup" Grid.ColumnSpan="3" Placement="Bottom" AllowsTransparency="True" StaysOpen="False" IsOpen="False">
             <Border Background="@CARD@" CornerRadius="12" BorderBrush="@BORDER@" BorderThickness="1" Padding="16,12" MinWidth="250" Margin="0,6,0,0">
               <ScrollViewer x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto">
               <StackPanel>
@@ -4324,6 +4331,28 @@ $script:MainXaml = @'
           </Popup>
         </Grid>
       </Border>
+
+      <!-- The guide. The shade has a real hole, so the control under it can be used. -->
+      <Grid x:Name="TourLayer" Grid.RowSpan="6" Visibility="Collapsed">
+        <Path x:Name="TourShade" Fill="#A6000000"/>
+        <Border x:Name="TourRing" HorizontalAlignment="Left" VerticalAlignment="Top" BorderBrush="@ACCENT@" BorderThickness="2" CornerRadius="12" IsHitTestVisible="False"/>
+        <Border x:Name="TourCard" Width="316" HorizontalAlignment="Center" VerticalAlignment="Top" Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="14" Padding="16,12,16,14" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+          <StackPanel>
+            <DockPanel>
+              <Button x:Name="TourCloseBtn" DockPanel.Dock="Right" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" Width="28" Height="28" FontSize="11" Style="{StaticResource IconBtnStyle}" ToolTip="יציאה מהמדריך (Esc)"/>
+              <TextBlock x:Name="TourTitle" FontSize="16" FontWeight="Bold" Foreground="@TEXT@" VerticalAlignment="Center" TextWrapping="Wrap"/>
+            </DockPanel>
+            <TextBlock x:Name="TourText" FontSize="13.5" LineHeight="20" Foreground="@TEXT2@" TextWrapping="Wrap" Margin="0,4,0,0"/>
+            <StackPanel x:Name="TourTries" Margin="0,4,0,0"/>
+            <TextBlock x:Name="TourDone" FontSize="13" FontWeight="SemiBold" Foreground="@ACCENT@" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
+            <DockPanel Margin="0,12,0,0" LastChildFill="False">
+              <TextBlock x:Name="TourCount" Foreground="@MUT@" FontSize="12" VerticalAlignment="Center"/>
+              <Button x:Name="TourNextBtn" DockPanel.Dock="Right" Content="הבא" FontSize="13" Padding="20,7" Style="{StaticResource PrimaryBtnStyle}"/>
+              <Button x:Name="TourPrevBtn" DockPanel.Dock="Right" Content="הקודם" FontSize="13" Padding="12,7" Margin="0,0,6,0" Style="{StaticResource IconBtnStyle}"/>
+            </DockPanel>
+          </StackPanel>
+        </Border>
+      </Grid>
 
       <Grid x:Name="DlgOverlay" Grid.RowSpan="6" Visibility="Collapsed" Background="Transparent">
         <Border Background="#66000000"/>
@@ -4407,6 +4436,268 @@ function New-WinIcon {
     } catch { return $null }
 }
 
+# ---------------------------------------------------------------------------
+# The guide: a tour over the real window, in which every example can be tried
+# ---------------------------------------------------------------------------
+
+# Target: the control to light up. Examples: texts typed into the quick box on click.
+# Try: a button, as label and action. Enter: runs when the step opens. Done: whether
+# the user did it, and DoneText is then shown.
+$script:TourSteps = @(
+    @{
+        Title = 'ברוכים הבאים'
+        Text = "נעבור יחד על התוכנה בכמה צעדים קצרים.`nהאזור המואר פעיל באמת: אפשר ללחוץ עליו ולנסות תוך כדי. משימות הדוגמה יימחקו בסיום, ומשימות שתכתבו בעצמכם יישארו."
+    }
+    @{
+        Title = 'הוספת משימה'
+        Text = 'כותבים משימה במילים רגילות ולוחצים Enter. התוכנה מבינה לבד את היום ואת השעה. לחצו על הדוגמה ואז על Enter:'
+        Target = { $script:QuickArea }
+        Examples = @('לשתות מים כל יום 21:00')
+        Done = { Test-TourAdded }
+        DoneText = 'מצוין! המשימה נוספה לרשימה.'
+    }
+    @{
+        Title = 'עוד דרכים לכתוב'
+        Text = 'סולמית מוסיפה קטגוריה, סימן קריאה מסמן משימה חשובה, והמילה "מתישהו" שומרת בלי תאריך. בלי שעה, נקבע 09:00. נסו אחת מהן:'
+        Target = { $script:QuickArea }
+        Examples = @('להגיש דוח מחר 10:00 #עבודה !', 'שיעור כל יום שני 20:00', 'לסדר ארון מתישהו')
+        Done = { Test-TourAdded }
+        DoneText = 'נוספה. היא מופיעה בלשונית שמתאימה לתאריך שלה.'
+    }
+    @{
+        Title = 'סימון שבוצע'
+        Text = 'לחצו על העיגול שליד המשימה. לחיצה נוספת מבטלת את הסימון. משימה חוזרת תופיע שוב במועד הבא. כדי לשנות את הסדר, גוררים את המשימה.'
+        Target = { Get-TourTaskCard }
+        Enter = { Open-TourTask }
+        Done = { @($script:Tasks | Where-Object { $_.Practice -and (Test-TaskDone $_) }).Count -gt 0 }
+        DoneText = 'כל הכבוד! הטבעת למעלה מראה כמה הושלם היום.'
+    }
+    @{
+        Title = 'עריכה, דילוג ומחיקה'
+        Text = "לחצו על שלוש הנקודות שבצד המשימה:`n• עריכה: שינוי כל הפרטים`n• לא היום: דילוג על היום במשימה חוזרת, בלי לשבור את הרצף`n• מחיקה: אפשר לבטל אותה במשך 8 שניות"
+        Target = { Get-TourTaskCard }
+        Enter = { Open-TourTask }
+    }
+    @{
+        Title = 'משימה עם כל הפרטים'
+        Text = "כפתור הפלוס פותח חלון מלא: חזרה שבועית, חודשית או כל כמה ימים, תזכורת מראש, הערות וקישורים, קטגוריה ותתי-משימות.`nלדוגמה: משימה בשם ""קניות"", ובתתי-המשימות חלב, לחם וביצים, כל אחד בשורה."
+        Target = { $script:AddBtn }
+    }
+    @{
+        Title = 'מה רואים ברשימה'
+        Text = 'הלשוניות בוחרות אילו ימים להציג. "מתישהו" מרכזת משימות בלי תאריך. משימה חד-פעמית שלא בוצעה נשארת ב"היום" תחת "באיחור". נסו לעבור ביניהן.'
+        Target = { $script:FilterBar }
+    }
+    @{
+        Title = 'לוח חודשי'
+        Text = 'הכפתור הזה פותח לוח של כל החודש. המספר מתחת ליום אומר כמה משימות יש בו, ולחיצה על היום מציגה אותן.'
+        Target = { $script:MonthBtn }
+    }
+    @{
+        Title = 'הכפתורים למעלה'
+        Text = "מימין לשמאל: חיפוש (Ctrl+F), לוח חודשי, נעיצה שמשאירה את החלון מעל כל התוכנות, מזעור וסגירה.`nגם אחרי הסגירה התוכנה ממשיכה לפעול ולהזכיר. פותחים אותה מחדש מהסמל שליד השעון."
+        Target = { $script:HeaderBtns }
+    }
+    @{
+        Title = 'התראות'
+        Text = 'בשעה של המשימה קופץ חלון קטן בפינת המסך. אפשר לסמן ממנו שבוצע, או לדחות: לכמה דקות, לשעה או למחר בבוקר. משימה חשובה תזכיר שוב כל 10 דקות.'
+        Try = @('הראו לי התראה לדוגמה', { Show-TourToast })
+    }
+    @{
+        Title = 'הוספה מכל מקום'
+        Text = 'גם כשעובדים בתוכנה אחרת, לחיצה על Ctrl+Alt+רווח פותחת שורת הוספה. כותבים משימה, לוחצים Enter וממשיכים לעבוד. Esc סוגר. אפשר לכבות את הקיצור בהגדרות.'
+        Try = @('פתחו לי את השורה', { Show-QuickWindow })
+    }
+    @{
+        Title = 'הגדרות'
+        Text = "כאן בוחרים צליל ועוצמה, ערכת צבעים, גודל תצוגה, סיכום בוקר והפעלה עם ווינדוס.`nכאן גם נמצאים הסיכום השבועי, שחזור מגיבוי, ייבוא וייצוא ליומן והחיבור ל-Todoist."
+        Target = { $script:SettingsBtn }
+    }
+    @{
+        Title = 'זהו, מוכנים!'
+        Text = 'אפשר לחזור למדריך בכל רגע מהכפתור המואר, ולבחור רק את הנושא שמעניין אתכם. בהצלחה!'
+        Target = { $script:GuideBtn }
+    }
+)
+
+function Show-GuideMenu {
+    $entries = @(, @('הסיור המלא', 0))
+    for ($i = 1; $i -lt $script:TourSteps.Count - 1; $i++) { $entries += , @($script:TourSteps[$i].Title, $i) }
+    Show-Menu $script:GuideBtn $entries { Start-Tour ([int]$this.Tag) }
+}
+
+function Start-Tour([int]$step) {
+    $script:SettingsPopup.IsOpen = $false
+    $script:SearchWrap.Visibility = 'Collapsed'
+    $script:SearchBox.Text = ''
+    $script:CatFilter = ''
+    $script:TourLayer.Visibility = 'Visible'
+    if ($null -eq $script:TourTimer) {
+        # Follows the lit control when the list changes, scrolls or is resized.
+        $script:TourTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:TourTimer.Interval = [TimeSpan]::FromMilliseconds(200)
+        $script:TourTimer.Add_Tick({ try { Update-Tour } catch { Write-Log ('Tour: ' + $_.Exception.Message); Stop-Tour } })
+    }
+    $script:TourTimer.Start()
+    Show-TourStep $step
+}
+
+function Stop-Tour {
+    if ($script:TourStep -lt 0) { return }
+    $script:TourStep = -1
+    $script:TourTimer.Stop()
+    $script:TourLayer.Visibility = 'Collapsed'
+    if (Test-TourExample $script:QuickBox.Text) { $script:QuickBox.Clear() }
+    Remove-PracticeTasks
+    Refresh-List
+}
+
+function Show-TourStep([int]$index) {
+    if ($index -ge $script:TourSteps.Count) { Stop-Tour; return }
+    $script:TourStep = [math]::Max(0, $index)
+    $step = $script:TourSteps[$script:TourStep]
+    if (Test-TourExample $script:QuickBox.Text) { $script:QuickBox.Clear() }
+    $script:TourKnown = @($script:Tasks | ForEach-Object { $_.Id })
+    $script:TourTitle.Text = $step.Title
+    $script:TourText.Text = $step.Text
+    $script:TourDone.Visibility = 'Collapsed'
+    $script:TourCount.Text = "$($script:TourStep + 1) מתוך $($script:TourSteps.Count)"
+    $script:TourPrevBtn.Visibility = if ($script:TourStep -eq 0) { 'Collapsed' } else { 'Visible' }
+    $script:TourNextBtn.Content = if ($script:TourStep -eq 0) { 'מתחילים' } elseif ($script:TourStep -eq $script:TourSteps.Count - 1) { 'סיום' } else { 'הבא' }
+    $script:TourTries.Children.Clear()
+    foreach ($text in @($step.Examples | Where-Object { $_ })) {
+        Add-TourButton $text $text { $script:QuickBox.Text = [string]$this.Tag; $script:QuickBox.CaretIndex = $script:QuickBox.Text.Length; [void]$script:QuickBox.Focus() }
+    }
+    if ($step.Try) { Add-TourButton $step.Try[0] '' $step.Try[1] }
+    if ($step.Enter) { & $step.Enter }
+    $script:TourAt = $null
+    $script:Window.UpdateLayout()
+    Update-Tour
+    [void]$script:TourNextBtn.Focus()
+}
+
+function Add-TourButton([string]$label, $tag, [scriptblock]$onClick) {
+    $text = New-Object System.Windows.Controls.TextBlock
+    $text.Text = $label
+    $text.TextWrapping = 'Wrap'
+    $b = New-Object System.Windows.Controls.Button
+    $b.Content = $text
+    $b.Tag = $tag
+    $b.FontSize = 13
+    $b.Padding = New-Object System.Windows.Thickness(12, 6, 12, 6)
+    $b.Margin = New-Object System.Windows.Thickness(0, 6, 0, 0)
+    $b.HorizontalAlignment = 'Left'
+    $b.Style = $script:Window.FindResource('FilterStyle')
+    $b.SetResourceReference([System.Windows.Controls.Control]::BackgroundProperty, 'T_TINT')
+    $b.SetResourceReference([System.Windows.Controls.Control]::ForegroundProperty, 'T_ACCENT')
+    $b.Add_Click($onClick)
+    $script:TourTries.Children.Add($b) > $null
+}
+
+# Moves the hole and the card to the lit control. Does nothing when nothing moved.
+function Update-Tour {
+    if ($script:TourStep -lt 0) { return }
+    $step = $script:TourSteps[$script:TourStep]
+    if ($step.Done -and $script:TourDone.Visibility -ne 'Visible' -and (& $step.Done)) {
+        $script:TourDone.Text = $step.DoneText
+        $script:TourDone.Visibility = 'Visible'
+        $script:TourAt = $null
+    }
+    $layer = $script:TourLayer
+    $width = $layer.ActualWidth
+    $height = $layer.ActualHeight
+    if ($width -le 0) { return }
+    $hole = [System.Windows.Rect]::Empty
+    $el = if ($script:UndoBar.Visibility -eq 'Visible') { $script:UndoBar } elseif ($step.Target) { & $step.Target } else { $null }
+    if ($null -ne $el -and $el.IsVisible) {
+        $hole = $el.TransformToVisual($layer).TransformBounds((New-Object System.Windows.Rect($el.RenderSize)))
+        $hole.Inflate(4, 4)
+        if ($script:TaskList.IsAncestorOf($el)) {
+            # A card that is partly scrolled away is lit only where it shows.
+            $hole.Intersect($script:TaskList.TransformToVisual($layer).TransformBounds((New-Object System.Windows.Rect($script:TaskList.RenderSize))))
+        }
+    }
+    $at = "$hole|$width|$height"
+    if ($at -eq $script:TourAt) { return }
+    $script:TourAt = $at
+
+    $all = New-Object System.Windows.Media.RectangleGeometry((New-Object System.Windows.Rect(0, 0, $width, $height)))
+    $card = $script:TourCard
+    $card.Margin = New-Object System.Windows.Thickness(0)
+    $card.Measure((New-Object System.Windows.Size($width, [double]::PositiveInfinity)))
+    $cardHeight = $card.DesiredSize.Height
+    if ($hole.IsEmpty) {
+        $script:TourShade.Data = $all
+        $script:TourRing.Visibility = 'Collapsed'
+        $top = ($height - $cardHeight) / 2
+    } else {
+        $cut = New-Object System.Windows.Media.RectangleGeometry($hole, 12, 12)
+        $script:TourShade.Data = New-Object System.Windows.Media.CombinedGeometry([System.Windows.Media.GeometryCombineMode]::Exclude, $all, $cut)
+        $script:TourRing.Visibility = 'Visible'
+        $script:TourRing.Width = $hole.Width
+        $script:TourRing.Height = $hole.Height
+        $script:TourRing.Margin = New-Object System.Windows.Thickness($hole.X, $hole.Y, 0, 0)
+        $top = $hole.Bottom + 10
+        if ($top + $cardHeight -gt $height - 8) { $top = $hole.Top - 10 - $cardHeight }
+        # No room on either side: keep to the edge that hides less of the control.
+        if ($top -lt 8) { $top = if ($hole.Top + $hole.Bottom -gt $height) { 8 } else { $height - $cardHeight - 8 } }
+    }
+    $card.Margin = New-Object System.Windows.Thickness(0, [math]::Max(0, $top), 0, 0)
+}
+
+function Test-TourExample([string]$text) {
+    foreach ($step in $script:TourSteps) { if (@($step.Examples) -contains $text -and $text) { return $true } }
+    return $false
+}
+
+function Test-TourAdded {
+    return @($script:Tasks | Where-Object { $script:TourKnown -notcontains $_.Id }).Count -gt 0
+}
+
+function Get-TourTaskCard {
+    $view = @($script:TaskList.ItemsSource | Where-Object { $_ -and $_.Practice }) | Select-Object -First 1
+    if ($null -eq $view) { return $null }
+    $item = $script:TaskList.ItemContainerGenerator.ContainerFromItem($view)
+    if ($null -eq $item -or [System.Windows.Media.VisualTreeHelper]::GetChildrenCount($item) -eq 0) { return $null }
+    $presenter = [System.Windows.Media.VisualTreeHelper]::GetChild($item, 0)
+    if ([System.Windows.Media.VisualTreeHelper]::GetChildrenCount($presenter) -eq 0) { return $null }
+    return [System.Windows.Media.VisualTreeHelper]::GetChild($presenter, 0).Children[1]
+}
+
+# The steps about a task card work on a practice task, never on a real one.
+function Open-TourTask {
+    $script:FiltToday.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+    if ($null -eq (@($script:TaskList.ItemsSource | Where-Object { $_ -and $_.Practice }) | Select-Object -First 1)) {
+        Add-TaskFromText $script:TourSteps[1].Examples[0]
+    }
+    $view = @($script:TaskList.ItemsSource | Where-Object { $_ -and $_.Practice }) | Select-Object -First 1
+    if ($null -ne $view) { $script:TaskList.ScrollIntoView($view) }
+}
+
+function Show-TourToast {
+    Open-TourTask
+    $t = @($script:Tasks | Where-Object { $_.Practice -and (Test-TodayTask $_) }) | Select-Object -First 1
+    if ($null -eq $t) { return }
+    foreach ($win in @($script:OpenToasts)) { if ($null -ne $win.Tag -and @($win.Tag.TaskIds) -contains $t.Id) { return } }
+    if (Test-TaskDone $t) { Mark-TaskDone $t.Id $false }
+    Show-Notifications @($t)
+}
+
+function Remove-PracticeTasks {
+    # A practice task that the user renamed has become a real one.
+    $titles = @(foreach ($step in $script:TourSteps) { foreach ($text in @($step.Examples | Where-Object { $_ })) { (ConvertFrom-QuickText $text).Title } })
+    $gone = @($script:Tasks | Where-Object { $_.Practice -and $titles -contains $_.Title } | ForEach-Object { [string]$_.Id })
+    if ($null -ne $script:Undo -and $script:Undo.Task.Practice) { Hide-UndoBar }
+    if ($gone.Count -eq 0) { return }
+    foreach ($win in @($script:OpenToasts)) {
+        if (@($win.Tag.TaskIds | Where-Object { $gone -contains $_ }).Count -gt 0) { Close-Toast $win }
+    }
+    foreach ($id in $gone) { if ($script:Snoozed.ContainsKey($id)) { $script:Snoozed.Remove($id) } }
+    $script:Tasks = @($script:Tasks | Where-Object { $gone -notcontains [string]$_.Id })
+    Save-Tasks
+    Save-Settings
+}
+
 # Enlarges the whole window, not only the text, so nothing is cut off.
 function Set-Scale([int]$percent) {
     $win = $script:Window
@@ -4463,6 +4754,7 @@ function New-TrayIcon {
 function Exit-App {
     if ($script:Exiting) { return }
     $script:Exiting = $true
+    try { Stop-Tour } catch {}
     try { Save-Tasks } catch {}
     try { Save-Settings } catch {}
     try { if ($null -ne $script:Hotkey) { $script:Hotkey.Unregister() } } catch {}
@@ -4555,6 +4847,13 @@ function Init-App {
     $script:SoundBtn = $script:SettingsPopup.FindName('SoundBtn')
     $minBtn = $win.FindName('MinBtn')
     $script:PinBtn = $win.FindName('PinBtn')
+    foreach ($n in 'HeaderBtns', 'QuickArea', 'FilterBar', 'MonthBtn', 'GuideBtn', 'TourLayer', 'TourShade', 'TourRing', 'TourCard', 'TourTitle', 'TourText', 'TourTries', 'TourDone', 'TourCount', 'TourNextBtn', 'TourPrevBtn', 'TourCloseBtn') {
+        Set-Variable -Name $n -Value $win.FindName($n) -Scope Script
+    }
+    $script:GuideBtn.Add_Click({ Show-GuideMenu })
+    $script:TourNextBtn.Add_Click({ Show-TourStep ($script:TourStep + 1) })
+    $script:TourPrevBtn.Add_Click({ Show-TourStep ($script:TourStep - 1) })
+    $script:TourCloseBtn.Add_Click({ Stop-Tour })
     $closeBtn = $win.FindName('CloseBtn')
     $script:AppIconImg = $win.FindName('AppIconImg')
 
@@ -4649,6 +4948,7 @@ function Init-App {
             if ($script:SearchWrap.Visibility -eq 'Collapsed') { $script:SearchWrap.Visibility = 'Visible' }
             $script:SearchBox.Focus()
         }
+        elseif ($_.Key -eq 'Escape' -and $script:TourStep -ge 0 -and $script:DlgOverlay.Visibility -ne 'Visible') { $_.Handled = $true; Stop-Tour }
         elseif ($script:DlgOverlay.Visibility -eq 'Visible') {
             if ($_.Key -eq 'Escape') {
                 $_.Handled = $true
@@ -4849,6 +5149,8 @@ function Init-App {
     })
 
     Load-Tasks
+    # Left behind only if the app was stopped in the middle of the guide.
+    Remove-PracticeTasks
     Backup-Tasks
     Ensure-FirstRunSample
     $missed = @(Initialize-Notified)
@@ -4926,6 +5228,10 @@ function Init-App {
             })
             $script:EntranceTimer.Start()
         } catch {}
+        if ($script:TourPending) {
+            $script:TourPending = $false
+            [void]$script:Window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::ApplicationIdle, [Action]{ Start-Tour 0 })
+        }
     })
 
     # Manual launches (via the launcher's --show, or any start that is not the
