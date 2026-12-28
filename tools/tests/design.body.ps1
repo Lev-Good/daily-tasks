@@ -86,6 +86,22 @@ try {
     Check "keys: arrows ($a, $b, $($sv.VerticalOffset))" ($a -eq 48 -and $b -eq 96 -and $sv.VerticalOffset -eq 48)
     [void](Key 'End'); $end = $sv.VerticalOffset -ge $sv.ScrollableHeight - 1; [void](Key 'PageUp'); $pg = $sv.VerticalOffset -lt $sv.ScrollableHeight - 50; [void](Key 'Home')
     Check 'keys: End, Page Up, Home' ($end -and $pg -and $sv.VerticalOffset -eq 0)
+    # What is really at the top of the list, and where: "title offset".
+    function TopCard {
+        foreach ($v in $script:TaskList.ItemsSource) {
+            $c = $script:TaskList.ItemContainerGenerator.ContainerFromItem($v)
+            if ($null -eq $c -or -not $c.IsVisible) { continue }
+            $y = $c.TranslatePoint((New-Object System.Windows.Point(0, 0)), $script:TaskList).Y
+            if ($y + $c.ActualHeight -gt 0) { return "$($v.Title) $([math]::Round($y))" }
+        }
+    }
+    foreach ($count in 30, 120) {
+        $script:Tasks = @(1..$count | ForEach-Object { $t = T "n$_" '23:00' $false; if ($_ % 3 -eq 0) { $t.Description = 'a longer card' }; $t }); $script:ShownList = ''; Refresh-List; Pump 200
+        $sv.ScrollToVerticalOffset(700); Pump 100; $was = TopCard; $watch = [Diagnostics.Stopwatch]::StartNew()
+        for ($i = 0; $i -lt 6; $i++) { Refresh-List; $script:TaskList.UpdateLayout() }; $ms = [int]($watch.ElapsedMilliseconds / 6); Pump 100; $is = TopCard
+        Check "scroll: six refreshes of $count tasks stay in place ($was / $is, $ms ms each)" ($was -eq $is)
+    }
+    $script:Tasks = @(1..30 | ForEach-Object { T "t$_" '23:00' $false }); $script:ShownList = ''; Refresh-List; Pump 200
     [void](Key 'Down'); [void](Key 'Down'); Refresh-List; Pump 100; $kept = $sv.VerticalOffset
     $script:Filter = 'all'; Refresh-List; Pump 100; $other = $sv.VerticalOffset; $script:Filter = 'today'; Refresh-List; Pump 100
     Check "scroll: a refresh keeps the place, another list starts at the top ($kept, $other)" ($kept -eq 96 -and $other -eq 0 -and $sv.VerticalOffset -eq 0)

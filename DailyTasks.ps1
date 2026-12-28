@@ -1418,8 +1418,12 @@ function Refresh-List {
             }
             $last = $name
         }
+        # Virtualizing only estimates the height of cards out of view, so the place moved a
+        # little with every refresh. Up to 80 cards are all measured instead.
+        [System.Windows.Controls.VirtualizingPanel]::SetIsVirtualizing($script:TaskList, $views.Count -gt 80)
         $script:TaskList.ItemsSource = [object[]]$views
         if ($null -ne $sv -and $script:TaskList.Items.Count -gt 0) {
+            if ($offset -gt 0) { $script:TaskList.UpdateLayout() }
             $sv.ScrollToVerticalOffset($offset)
         }
         $script:EmptyMsg.Visibility = if ($views.Count -eq 0) { 'Visible' } else { 'Collapsed' }
