@@ -86,6 +86,9 @@ try {
     Check "keys: arrows ($a, $b, $($sv.VerticalOffset))" ($a -eq 48 -and $b -eq 96 -and $sv.VerticalOffset -eq 48)
     [void](Key 'End'); $end = $sv.VerticalOffset -ge $sv.ScrollableHeight - 1; [void](Key 'PageUp'); $pg = $sv.VerticalOffset -lt $sv.ScrollableHeight - 50; [void](Key 'Home')
     Check 'keys: End, Page Up, Home' ($end -and $pg -and $sv.VerticalOffset -eq 0)
+    [void](Key 'Down'); [void](Key 'Down'); Refresh-List; Pump 100; $kept = $sv.VerticalOffset
+    $script:Filter = 'all'; Refresh-List; Pump 100; $other = $sv.VerticalOffset; $script:Filter = 'today'; Refresh-List; Pump 100
+    Check "scroll: a refresh keeps the place, another list starts at the top ($kept, $other)" ($kept -eq 96 -and $other -eq 0 -and $sv.VerticalOffset -eq 0)
     $script:QuickBox.Text = 'abc'
     Check 'keys: arrows also from the text line, Home stays with the text' ((Key 'Down' $script:QuickBox) -and $sv.VerticalOffset -eq 48 -and -not (Key 'Home' $script:QuickBox) -and -not (Key 'A' $script:QuickBox))
     $script:QuickBox.Text = ''

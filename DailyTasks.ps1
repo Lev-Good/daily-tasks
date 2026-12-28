@@ -113,6 +113,7 @@ $script:LastShown = @{}
 $script:TourStep = -1
 $script:TourPending = $false
 $script:HebrewOn = $true
+$script:ShownList = ''
 $script:NoSave = $false
 $script:ShowToastsFullscreen = $false
 $script:Filter = 'today'
@@ -1278,7 +1279,12 @@ function New-TaskView($t, $today, [bool]$isToday) {
 }
 
 function Get-TaskScrollViewer {
-    try { return $script:TaskList.Template.FindName('PART_ScrollViewer', $script:TaskList) } catch { return $null }
+    # The standard list template gives its scroll viewer no name, so it is found by type.
+    $x = $script:TaskList
+    while ($null -ne $x -and $x -isnot [System.Windows.Controls.ScrollViewer]) {
+        $x = if ([System.Windows.Media.VisualTreeHelper]::GetChildrenCount($x) -gt 0) { [System.Windows.Media.VisualTreeHelper]::GetChild($x, 0) } else { $null }
+    }
+    return $x
 }
 
 # Draws the progress ring clockwise from 12 o'clock (62x62 box, stroke 7).
@@ -1369,7 +1375,10 @@ function Refresh-List {
         $q = $script:SearchBox.Text.Trim().ToLower()
         $sv = Get-TaskScrollViewer
         $offset = 0.0
-        if ($null -ne $sv) { $offset = $sv.VerticalOffset }
+        # The place is kept when the same list is refreshed; another list starts at its top.
+        $shown = "$($script:Filter)|$($script:CatFilter)|$q"
+        if ($null -ne $sv -and $shown -eq $script:ShownList) { $offset = $sv.VerticalOffset }
+        $script:ShownList = $shown
         $anyCategory = @($script:Tasks | Where-Object { $_.Category }).Count -gt 0
         if (-not $anyCategory) { $script:CatFilter = '' }
         $script:CatBtn.Visibility = if ($anyCategory) { 'Visible' } else { 'Collapsed' }
