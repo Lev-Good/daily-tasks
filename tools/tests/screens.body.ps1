@@ -1,4 +1,4 @@
-function Shot($name, $el) {
+﻿function Shot($name, $el) {
     $el.UpdateLayout()
     $b = New-Object System.Windows.Media.Imaging.RenderTargetBitmap([int]($el.ActualWidth*1.5), [int]($el.ActualHeight*1.5), 144, 144, [System.Windows.Media.PixelFormats]::Pbgra32)
     $b.Render($el)
@@ -21,6 +21,12 @@ $c = $script:TaskList.PointToScreen((New-Object System.Windows.Point(($script:Ta
 [W.U]::mouse_event(0x800, 0, 0, -120, [IntPtr]::Zero); Pump 300; "REAL wheel step: $($sv.VerticalOffset)" | Write-Host
 $sv.ScrollToTop(); Pump 200
 for ($i = 0; $i -lt 40; $i++) { [W.U]::mouse_event(0x800, 0, 0, -6, [IntPtr]::Zero); Pump 8 }; Pump 200; "REAL 40 touch moves of 6 (2 steps): $($sv.VerticalOffset)" | Write-Host
+$ev = New-Object System.Windows.Input.KeyEventArgs([System.Windows.Input.Keyboard]::PrimaryDevice, [System.Windows.PresentationSource]::FromVisual($script:Window), 0, 'Down')
+$ev.RoutedEvent = [System.Windows.UIElement]::PreviewKeyDownEvent
+$ev.Source = $script:Window; $Error.Clear()
+Write-Host "REAL dbg mod=$([System.Windows.Input.Keyboard]::Modifiers) dlg=$($script:DlgOverlay.Visibility) tour=$($script:TourStep) root=$($ev.InputSource.RootVisual) same=$($ev.InputSource.RootVisual -eq $script:Window) org=$($ev.OriginalSource)"
+Set-PSDebug -Trace 1; Invoke-KeyScroll $ev; Set-PSDebug -Trace 0
+Write-Host "REAL dbg handled=$($ev.Handled) err=$($Error -join ' | ')"
 $sv.ScrollToTop(); Pump 200
 $f = [System.Windows.Input.Keyboard]::FocusedElement; "REAL focus: $f active=$($script:Window.IsActive)" | Write-Host
 $x = $script:FiltAll.PointToScreen((New-Object System.Windows.Point(20, 10))); [void][W.U]::SetCursorPos([int]$x.X, [int]$x.Y); [W.U]::mouse_event(2,0,0,0,[IntPtr]::Zero); [W.U]::mouse_event(4,0,0,0,[IntPtr]::Zero); Pump 300
