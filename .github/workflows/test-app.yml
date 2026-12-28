@@ -48,3 +48,8 @@ jobs:
         run: |
           ./tools/tests/run.ps1 -Body robustness
           exit $LASTEXITCODE
+      - name: Features
+        shell: powershell
+        run: |
+          ./tools/tests/run.ps1 -Body features
+          exit $LASTEXITCODE

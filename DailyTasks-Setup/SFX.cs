@@ -24,13 +24,13 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("משימות יומיות")]
 [assembly: AssemblyCompany("Lev-Good")]
 [assembly: AssemblyDescription("Installer for משימות יומיות")]
-[assembly: AssemblyVersion("1.5.3.0")]
-[assembly: AssemblyFileVersion("1.5.3.0")]
-[assembly: AssemblyInformationalVersion("1.5.3")]
+[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyFileVersion("1.6.0.0")]
+[assembly: AssemblyInformationalVersion("1.6.0")]
 
 class Program
 {
-    const string Version = "1.5.3";
+    const string Version = "1.6.0";
     const string AppFolderName = "DailyTasks";
     const string AppExeName = "DailyTasks.exe";
 
