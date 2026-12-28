@@ -35,9 +35,7 @@ $files = @(
     'uninstall.cmd',
     'uninstall.ps1',
     'README.txt',
-    'setup.ps1',
-    'sound.wav',
-    'success.wav'
+    'setup.ps1'
 )
 
 $res = $files | ForEach-Object { '/resource:' + $_ }

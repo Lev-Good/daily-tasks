@@ -4,7 +4,6 @@
 מה כוללת החבילה:
 - DailyTasks.ps1 - קובץ התוכנה הראשי
 - DailyTasks.cmd - קובץ הפעלה פשוט
-- sound.wav, success.wav - צלילי התראות
 - tasks.json - המשימות הקיימות שלך (אם יש)
 - install.cmd + setup.ps1 - המתקין
 

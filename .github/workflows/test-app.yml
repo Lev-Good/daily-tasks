@@ -12,54 +12,25 @@ jobs:
   test:
     runs-on: windows-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        body: [snooze-midnight, integrations, design, reminders, robustness, features, extras, guide, hebrew]
+    name: ${{ matrix.body }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Snooze across midnight (old version, expected to fail)
+      - name: Old version (expected to fail)
+        if: matrix.body == 'snooze-midnight'
         shell: powershell
         run: |
           cmd /c "git show v1.4.12:DailyTasks.ps1 > $env:RUNNER_TEMP\old.ps1"
           ./tools/tests/run.ps1 -Script "$env:RUNNER_TEMP\old.ps1"
           Write-Host "old version: $LASTEXITCODE failed checks"
           exit 0
-      - name: Snooze across midnight (this branch)
+      - name: This branch
         shell: powershell
         run: |
-          ./tools/tests/run.ps1
-          exit $LASTEXITCODE
-      - name: Calendar files and Todoist
-        shell: powershell
-        run: |
-          ./tools/tests/run.ps1 -Body integrations
-          exit $LASTEXITCODE
-      - name: Redesigned screens
-        shell: powershell
-        run: |
-          ./tools/tests/run.ps1 -Body design
-          exit $LASTEXITCODE
-      - name: Reminders
-        shell: powershell
-        run: |
-          ./tools/tests/run.ps1 -Body reminders
-          exit $LASTEXITCODE
-      - name: Robustness
-        shell: powershell
-        run: |
-          ./tools/tests/run.ps1 -Body robustness
-          exit $LASTEXITCODE
-      - name: Features
-        shell: powershell
-        run: |
-          ./tools/tests/run.ps1 -Body features
-          exit $LASTEXITCODE
-      - name: Extras
-        shell: powershell
-        run: |
-          ./tools/tests/run.ps1 -Body extras
-          exit $LASTEXITCODE
-      - name: Guide
-        shell: powershell
-        run: |
-          ./tools/tests/run.ps1 -Body guide
+          ./tools/tests/run.ps1 -Body ${{ matrix.body }}
           exit $LASTEXITCODE

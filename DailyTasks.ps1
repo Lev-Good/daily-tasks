@@ -51,6 +51,17 @@ public class DailyTasksHotkey : NativeWindow {
 "@ -ErrorAction Stop
 } catch {}
 
+# Stored days are always yyyy-MM-dd in the Gregorian calendar. With the Hebrew calendar
+# chosen in Windows, ToString would otherwise write other digits into tasks.json.
+function Set-GregorianCulture {
+    try {
+        $c = [Globalization.CultureInfo][System.Threading.Thread]::CurrentThread.CurrentCulture.Clone()
+        $c.DateTimeFormat.Calendar = New-Object System.Globalization.GregorianCalendar
+        [System.Threading.Thread]::CurrentThread.CurrentCulture = $c
+    } catch {}
+}
+Set-GregorianCulture
+
 # Single instance: the first process owns the mutex; a second launch asks the
 # running instance to show its window and exits. Every step is guarded - if the
 # mutex cannot be created at all (locked-down machine) the app still starts
@@ -93,6 +104,8 @@ $script:CatFilter = ''
 $script:LastShown = @{}
 $script:TourStep = -1
 $script:TourPending = $false
+$script:HebrewOn = $true
+$script:NoSave = $false
 $script:ShowToastsFullscreen = $false
 $script:Filter = 'today'
 $script:ThemeMode = 'auto'
@@ -131,7 +144,7 @@ $script:InstallExitTimer = $null
 $script:UiErrorShown = $false
 $script:Tray = $null
 $script:App = $null
-$script:AppVersion = '1.7.0'
+$script:AppVersion = '1.8.0'
 $script:UpdateUrl = 'https://api.github.com/repos/Lev-Good/daily-tasks/releases/latest'
 $script:UpdateJob = $null
 $script:UpdateTimer = $null
@@ -285,16 +298,180 @@ function Write-FileAtomic([string]$path, [string]$text) {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Hebrew dates. Only the Gregorian day is stored; the Hebrew one is worked out from it
+# by .NET's own HebrewCalendar, offline. It covers the years 1583-2239.
+# ---------------------------------------------------------------------------
+$script:HebCal = New-Object System.Globalization.HebrewCalendar
+# Position = number of the month in a leap year, so a name always means the same number.
+$script:HebMonths = @('', 'תשרי', 'חשוון', 'כסלו', 'טבת', 'שבט', 'אדר א׳', 'אדר ב׳', 'ניסן', 'אייר', 'סיוון', 'תמוז', 'אב', 'אלול', 'אדר')
+
+# Month: 1-13 as in a leap year (6 = Adar I, 7 = Adar II), 14 = Adar of a regular year.
+function Get-HebrewDate($d) {
+    if ($null -eq $d -or $d -lt $script:HebCal.MinSupportedDateTime -or $d -gt $script:HebCal.MaxSupportedDateTime) { return $null }
+    $y = $script:HebCal.GetYear($d)
+    $m = $script:HebCal.GetMonth($d)
+    if (-not $script:HebCal.IsLeapYear($y)) { if ($m -eq 6) { $m = 14 } elseif ($m -gt 6) { $m++ } }
+    return [pscustomobject]@{ Year = $y; Month = $m; Day = $script:HebCal.GetDayOfMonth($d) }
+}
+
+# The calendar's own number of a month in that year; 0 when the year has no such month.
+function Get-HebrewMonthNumber([int]$year, [int]$month) {
+    if ($script:HebCal.IsLeapYear($year)) { if ($month -eq 14) { return 0 }; return $month }
+    if ($month -eq 14) { return 6 }
+    if ($month -eq 6 -or $month -eq 7) { return 0 }
+    if ($month -gt 7) { return $month - 1 }
+    return $month
+}
+
+# Gregorian day of a Hebrew date, or nothing when there is no such date.
+function ConvertFrom-HebrewDate([int]$year, [int]$month, [int]$day) {
+    if ($year -lt 5344 -or $year -gt 5998) { return $null }
+    $m = Get-HebrewMonthNumber $year $month
+    if ($m -eq 0 -or $day -lt 1 -or $day -gt $script:HebCal.GetDaysInMonth($year, $m)) { return $null }
+    return $script:HebCal.ToDateTime($year, $m, $day, 0, 0, 0, 0)
+}
+
+# 15 -> ט״ו. Years are written without the thousands, as is usual.
+function Format-HebrewNumber([int]$n) {
+    $n = $n % 1000
+    $text = ''
+    foreach ($p in @(400, 'ת'), @(300, 'ש'), @(200, 'ר'), @(100, 'ק'), @(90, 'צ'), @(80, 'פ'), @(70, 'ע'), @(60, 'ס'), @(50, 'נ'), @(40, 'מ'), @(30, 'ל'), @(20, 'כ'), @(16, 'טז'), @(15, 'טו'), @(10, 'י'), @(9, 'ט'), @(8, 'ח'), @(7, 'ז'), @(6, 'ו'), @(5, 'ה'), @(4, 'ד'), @(3, 'ג'), @(2, 'ב'), @(1, 'א')) {
+        while ($n -ge $p[0]) { $text += $p[1]; $n -= $p[0] }
+    }
+    if ($text.Length -le 1) { return $text + [char]0x05F3 }
+    return $text.Insert($text.Length - 1, [string][char]0x05F4)
+}
+
+function Format-HebrewDate($d, [switch]$Year) {
+    $h = Get-HebrewDate $d
+    if ($null -eq $h) { return '' }
+    $text = (Format-HebrewNumber $h.Day) + ' ב' + $script:HebMonths[$h.Month]
+    if ($Year) { $text += ' ' + (Format-HebrewNumber $h.Year) }
+    return $text
+}
+
+# The days on which a yearly Hebrew task falls in one Hebrew year.
+function Get-HebrewYearDays($t, [int]$year) {
+    $start = Get-TaskDate $t
+    if ($null -eq $start) { return }
+    $h = Get-HebrewDate $start
+    if ($null -eq $h) { return }
+    $months = @($h.Month)
+    if ($script:HebCal.IsLeapYear($year)) {
+        # Adar of a regular year: the user chose the first, the second or both (3).
+        if ($h.Month -eq 14) { $months = switch ([int]$t.HebrewAdar) { 1 { 6 } 3 { 6, 7 } default { 7 } } }
+    } elseif ($h.Month -eq 6 -or $h.Month -eq 7) { $months = @(14) }
+    foreach ($m in @($months)) {
+        $d = ConvertFrom-HebrewDate $year $m $h.Day
+        if ($null -eq $d) {
+            # The 30th in a year in which that month has 29 days.
+            $d = ConvertFrom-HebrewDate $year $m 29
+            if ($null -ne $d -and $t.HebrewShort -eq 'next') { $d = $d.AddDays(1) }
+        }
+        if ($null -ne $d) { $d }
+    }
+}
+
+function Test-HebrewOnDate($t, [datetime]$day) {
+    $h = Get-HebrewDate $day
+    if ($null -eq $h) { return $false }
+    if ($t.Repeat -eq 'HebrewYearly') { return @(Get-HebrewYearDays $t $h.Year) -contains $day.Date }
+    $start = Get-HebrewDate (Get-TaskDate $t)
+    if ($null -eq $start) { return $false }
+    if ($start.Day -le 29) { return $h.Day -eq $start.Day }
+    if ($h.Day -eq 30) { return $true }
+    # A month of 29 days: on its last day, or on the first of the next month.
+    if ($t.HebrewShort -eq 'next') { return $h.Day -eq 1 -and (Get-HebrewDate $day.AddDays(-1)).Day -eq 29 }
+    return $h.Day -eq 29 -and (Get-HebrewDate $day.AddDays(1)).Day -eq 1
+}
+
+# The first days from $from on, at most $count of them.
+function Get-HebrewDays($t, [datetime]$from, [int]$count) {
+    $start = Get-TaskDate $t
+    if ($null -eq $start) { return }
+    if ($start -gt $from) { $from = $start }
+    $h = Get-HebrewDate $from
+    if ($null -eq $h) { return }
+    if ($t.Repeat -eq 'HebrewYearly') {
+        $days = @(for ($y = $h.Year; $y -le $h.Year + $count; $y++) { Get-HebrewYearDays $t $y })
+        return @($days | Where-Object { $_ -ge $from.Date } | Select-Object -First $count)
+    }
+    $days = @()
+    for ($d = $from.Date; $days.Count -lt $count -and $d -lt $script:HebCal.MaxSupportedDateTime.AddDays(-2); $d = $d.AddDays(1)) {
+        if (Test-HebrewOnDate $t $d) { $days += $d }
+    }
+    return $days
+}
+
+# Finds "כ״ה בכסלו", with or without a year. Returns the matched text, month, day and year (0 = none).
+function Find-HebrewDate([string]$text) {
+    $q = '["''\u05F3\u05F4\u201D\u2019]'
+    $months = 'תשרי|מר[ -]?חשוו?ן|חשוו?ן|כסלי?ו|טבת|שבט|אדר\s+(?:א|ב|ראשון|שני)(?![א-ת])' + $q + '?|אדר|ניסן|אייר|סיוו?ן|תמוז|(?:מנחם[ -])?אב|אלול'
+    foreach ($m in [regex]::Matches($text, "(?<![^\s(])ב?-?((?:[א-ת]${q}?){1,3})\s+(ב?)(?:חודש\s+)?(${months})(?:\s+(ה?${q}?ת[א-ת]{1,2}${q}[א-ת]))?(?![א-ת""])")) {
+        $raw = $m.Groups[1].Value
+        # Without quotes and without "ב" these could be ordinary words.
+        if ($raw -notmatch $q -and -not $m.Groups[2].Value) { continue }
+        $day = 0
+        $plain = $raw -replace $q, ''
+        for ($i = 1; $i -le 30; $i++) { if (((Format-HebrewNumber $i) -replace '[\u05F3\u05F4]', '') -eq $plain) { $day = $i } }
+        if ($day -eq 0) { continue }
+        $name = $m.Groups[3].Value -replace $q, '' -replace '\s+', ' '
+        $month = switch -Regex ($name) {
+            'תשרי' { 1 } 'חשו' { 2 } 'כסל' { 3 } 'טבת' { 4 } 'שבט' { 5 }
+            '^אדר (א|ראשון)$' { 6 } '^אדר (ב|שני)$' { 7 } '^אדר$' { 14 }
+            'ניסן' { 8 } 'אייר' { 9 } 'סיו' { 10 } 'תמוז' { 11 } 'אב$' { 12 } 'אלול' { 13 }
+        }
+        $year = 0
+        if ($m.Groups[4].Success) {
+            $letters = $m.Groups[4].Value -replace $q, '' -replace '^ה(?=ת)', ''
+            $values = @{}; $v = 1
+            foreach ($c in 'אבגדהוזחט'.ToCharArray()) { $values[$c] = $v++ }
+            $v = 10; foreach ($c in 'יכלמנסעפצ'.ToCharArray()) { $values[$c] = $v; $v += 10 }
+            $v = 100; foreach ($c in 'קרשת'.ToCharArray()) { $values[$c] = $v; $v += 100 }
+            $values[[char]'ן'] = 50; $values[[char]'ך'] = 20; $values[[char]'ם'] = 40; $values[[char]'ף'] = 80; $values[[char]'ץ'] = 90
+            $year = 5000
+            foreach ($c in $letters.ToCharArray()) { $year += [int]$values[$c] }
+        }
+        return [pscustomobject]@{ Text = $m.Value; Day = $day; Month = [int]$month; Year = $year }
+    }
+    return $null
+}
+
+# The Gregorian day meant by a found date. Without a year: the nearest one that is not over.
+function Resolve-HebrewDate($found, [datetime]$from) {
+    $h = Get-HebrewDate $from
+    foreach ($y in $(if ($found.Year) { $found.Year } else { $h.Year..($h.Year + 20) })) {
+        $m = $found.Month
+        $leap = $script:HebCal.IsLeapYear($y)
+        if ($m -eq 14 -and $leap) { $m = 7 }
+        elseif (($m -eq 6 -or $m -eq 7) -and -not $leap -and $found.Year) { $m = 14 }
+        $d = ConvertFrom-HebrewDate $y $m $found.Day
+        if ($null -ne $d -and ($found.Year -or $d -ge $from.Date)) { return $d }
+    }
+    return $null
+}
+
 # Assigning to a property that does not exist throws, so missing ones are added.
 function Add-MissingFields($t) {
     $defaults = @{
         Id = [guid]::NewGuid().ToString(); Title = ''; Description = ''; Time = ''; Repeat = 'Once'; Days = @()
-        Date = ''; Every = 0; Completed = $null; Notify = $true; Sound = $true; RemindBefore = 0
+        Date = ''; Every = 0; HebrewAdar = 2; HebrewShort = 'last'; Completed = $null; Notify = $true; Sound = $true; RemindBefore = 0
         Steps = @(); Skipped = @(); Category = ''; Important = $false; Created = ''; SnoozeDays = @()
     }
     foreach ($name in $defaults.Keys) {
         if (-not $t.PSObject.Properties[$name]) { $t | Add-Member -NotePropertyName $name -NotePropertyValue $defaults[$name] }
     }
+}
+
+# Versions before 1.8.0 wrote days in Hebrew letters when Windows used the Hebrew calendar.
+function Repair-Day([string]$day) {
+    if (-not $day -or $day -match '^\d{4}-\d{2}-\d{2}$') { return $day }
+    try {
+        $he = New-Object System.Globalization.CultureInfo('he-IL')
+        $he.DateTimeFormat.Calendar = $script:HebCal
+        return [datetime]::ParseExact($day, 'yyyy-MM-dd', $he).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    } catch { return $day }
 }
 
 # Returns the tasks of a file, or throws when it cannot be read.
@@ -309,9 +486,10 @@ function Read-TaskFile([string]$path) {
         Add-MissingFields $t
         $comp = @{}
         if ($null -ne $t.Completed) {
-            foreach ($p in $t.Completed.PSObject.Properties) { $comp[$p.Name] = [bool]$p.Value }
+            foreach ($p in $t.Completed.PSObject.Properties) { $comp[(Repair-Day $p.Name)] = [bool]$p.Value }
         }
         $t.Completed = $comp
+        $t.Date = Repair-Day ([string]$t.Date)
         $t
     }
 }
@@ -352,6 +530,100 @@ function Get-Backups {
         Where-Object { $_.Name -match '^tasks-\d{4}-\d{2}-\d{2}\.json$' } | Sort-Object Name -Descending
 }
 
+# Deletes the whole list. The list is first saved as today's backup, so "שחזור מגיבוי" brings it back.
+function Remove-AllTasks {
+    $list = @($script:Tasks)
+    if ($list.Count -eq 0) { return $true }
+    try {
+        Save-Tasks
+        $dir = Join-Path $PSScriptRoot 'backups'
+        [void][System.IO.Directory]::CreateDirectory($dir)
+        $day = (Get-Date).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        $file = Join-Path $dir "tasks-$day.json"
+        [System.IO.File]::Copy($script:DataFile, $file, $true)
+        if (@(Read-TaskFile $file).Count -ne $list.Count) { throw 'the backup does not hold every task' }
+        $script:BackupDay = $day
+    } catch {
+        Write-Log ('Remove-AllTasks: ' + $_.Exception.Message)
+        return $false
+    }
+    foreach ($win in @($script:OpenToasts)) { Close-Toast $win }
+    $script:DeferredToasts = @()
+    $script:Snoozed = @{}
+    $hidden = @($script:TodoistHidden)
+    # Deleting here does not delete in Todoist, so remember not to bring them back.
+    $script:TodoistHidden = $hidden + @($list | Where-Object { [string]$_.ExternalId -like 'todoist:*' } | ForEach-Object { ([string]$_.ExternalId).Substring(8) })
+    $script:Tasks = @()
+    Save-Tasks
+    Save-Settings
+    Refresh-List
+    Show-UndoBar "נמחקו $($list.Count) משימות" @{ All = $list; Hidden = $hidden }
+    return $true
+}
+
+function Show-DeleteAllDialog {
+    $n = @($script:Tasks).Count
+    if ($n -eq 0) { [void](Show-MessageDialog 'אין משימות למחיקה.' 'מחיקת כל המשימות'); return }
+    $text = "למחוק את כל $n המשימות?`nההגדרות יישארו. המשימות יישמרו בגיבוי של היום, ואפשר יהיה להחזיר אותן דרך ""שחזור מגיבוי"" במשך כשבוע."
+    if (@($script:Tasks | Where-Object { [string]$_.ExternalId -like 'todoist:*' }).Count) { $text += "`nמשימות מ-Todoist יוסרו רק מכאן, ולא מ-Todoist עצמו." }
+    if ((Show-MessageDialog $text 'מחיקת כל המשימות' -Confirm -OkText 'מחיקה') -ne 'yes') { return }
+    if (-not (Remove-AllTasks)) { [void](Show-MessageDialog 'לא ניתן היה ליצור גיבוי, ולכן שום משימה לא נמחקה.' 'מחיקת כל המשימות') }
+}
+
+# Everything the app wrote about the user. Nothing else in the folder is touched.
+function Get-UserDataFiles {
+    foreach ($pattern in 'tasks.json', 'tasks.json.*', 'settings.json', 'settings.json.*', 'error.log', 'launcher.log') {
+        Get-ChildItem -LiteralPath $PSScriptRoot -Filter $pattern -File -Force -ErrorAction SilentlyContinue
+    }
+    Get-Backups
+}
+
+# Returns the names of the files that could not be deleted.
+function Clear-UserData {
+    foreach ($f in @(Get-UserDataFiles)) { try { [System.IO.File]::Delete($f.FullName) } catch {} }
+    return @(Get-UserDataFiles | Where-Object { $_.Name -ne 'launcher.log' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+}
+
+function Show-ResetDialog {
+    $box = New-Object System.Windows.Controls.StackPanel
+    $box.Children.Add((New-Text "יימחקו לתמיד כל המשימות, ההיסטוריה, ההגדרות, החיבור ל-Todoist וגם הגיבויים. התוכנה תיפתח מחדש כאילו הותקנה עכשיו.`nאי אפשר לבטל את הפעולה." 14 'TEXT2')) > $null
+    $ask = New-Text 'לאישור, כתבו את המילה איפוס:' 13 'TEXT' 'SemiBold'
+    $ask.Margin = New-Object System.Windows.Thickness(0, 12, 0, 6)
+    $box.Children.Add($ask) > $null
+    $script:ResetWord = New-Object System.Windows.Controls.TextBox
+    $box.Children.Add($script:ResetWord) > $null
+    if ((Show-MessageDialog $box 'איפוס התוכנה' -Confirm -OkText 'איפוס') -ne 'yes') { return }
+    if ($script:ResetWord.Text.Trim() -ne 'איפוס') { [void](Show-MessageDialog 'המילה לא נכתבה, ולכן שום דבר לא נמחק.' 'איפוס התוכנה'); return }
+    Reset-App
+}
+
+function Reset-App {
+    # Ends the running sync first, and from here on nothing is written back.
+    try { if ($null -ne $script:TodoistJob) { Remove-Job $script:TodoistJob -Force } } catch {}
+    $script:NoSave = $true
+    $left = @(Clear-UserData)
+    if ($left.Count -gt 0) {
+        $script:NoSave = $false
+        Save-Tasks
+        Save-Settings
+        [void](Show-MessageDialog "האיפוס לא הושלם. קבצים שלא נמחקו: $($left -join ', ')`nייתכן שהם פתוחים בתוכנה אחרת." 'איפוס התוכנה')
+        return
+    }
+    Restart-App
+}
+
+# The mutex is given up first, or the new copy would only wake this one and exit.
+function Restart-App {
+    try { if ($null -ne $script:ShowEvent) { $script:ShowEvent.Dispose(); $script:ShowEvent = $null } } catch {}
+    try { $mutex.ReleaseMutex(); $mutex.Dispose() } catch { Write-Log ('Restart-App: ' + $_.Exception.Message) }
+    $exe = Join-Path $PSScriptRoot 'DailyTasks.exe'
+    try {
+        if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -ArgumentList '--show' -WorkingDirectory $PSScriptRoot }
+        else { Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', ('"' + (Join-Path $PSScriptRoot 'DailyTasks.ps1') + '"'), '--show' }
+    } catch { Write-Log ('Restart-App: ' + $_.Exception.Message) }
+    Exit-App
+}
+
 function Restore-Backup([string]$path) {
     try {
         $list = @(Read-TaskFile $path)
@@ -384,6 +656,7 @@ function Show-BackupMenu {
 }
 
 function Save-Tasks {
+    if ($script:NoSave) { return }
     try {
         # Keep the full completion history so the streak counter is never cut short.
         $json = $script:Tasks | ConvertTo-Json -Depth 8
@@ -400,6 +673,7 @@ function Load-Settings {
             if ($null -ne $s -and $null -ne $s.StartMinimized) { $script:StartMinimized = [bool]$s.StartMinimized }
             if ($null -ne $s -and $null -ne $s.Pinned) { $script:Pinned = [bool]$s.Pinned }
             if ($null -ne $s -and $null -ne $s.ShowToastsFullscreen) { $script:ShowToastsFullscreen = [bool]$s.ShowToastsFullscreen }
+            if ($null -ne $s -and $null -ne $s.Hebrew) { $script:HebrewOn = [bool]$s.Hebrew }
             if ($null -ne $s -and $null -ne $s.Hotkey) { $script:HotkeyOn = [bool]$s.Hotkey }
             if ($null -ne $s -and $null -ne $s.Morning) { $script:MorningOn = [bool]$s.Morning }
             if ($null -ne $s -and $s.MorningDay) { $script:MorningDay = [string]$s.MorningDay }
@@ -452,8 +726,9 @@ function Import-Snoozed($list) {
 }
 
 function Save-Settings {
+    if ($script:NoSave) { return }
     try {
-        $s = [pscustomobject]@{ Sound = [bool]$script:SoundEnabled; NotifySound = [string]$script:NotifySound; NotifyVolume = [int]$script:NotifyVolume; StartMinimized = [bool]$script:StartMinimized; ShowToastsFullscreen = [bool]$script:ShowToastsFullscreen; Theme = [string]$script:ThemeMode; SampleAdded = [bool]$script:SampleAdded; TodoistToken = [string]$script:TodoistToken; TodoistPendingClose = @($script:TodoistPendingClose); TodoistPendingReopen = @($script:TodoistPendingReopen); TodoistHidden = @($script:TodoistHidden); Snoozed = @(Export-Snoozed); Notified = @(Export-Notified); Hotkey = [bool]$script:HotkeyOn; Morning = [bool]$script:MorningOn; MorningDay = [string]$script:MorningDay; UiScale = [int]$script:UiScale; Pinned = [bool]$script:Pinned }
+        $s = [pscustomobject]@{ Sound = [bool]$script:SoundEnabled; NotifySound = [string]$script:NotifySound; NotifyVolume = [int]$script:NotifyVolume; StartMinimized = [bool]$script:StartMinimized; ShowToastsFullscreen = [bool]$script:ShowToastsFullscreen; Theme = [string]$script:ThemeMode; SampleAdded = [bool]$script:SampleAdded; TodoistToken = [string]$script:TodoistToken; TodoistPendingClose = @($script:TodoistPendingClose); TodoistPendingReopen = @($script:TodoistPendingReopen); TodoistHidden = @($script:TodoistHidden); Snoozed = @(Export-Snoozed); Notified = @(Export-Notified); Hebrew = [bool]$script:HebrewOn; Hotkey = [bool]$script:HotkeyOn; Morning = [bool]$script:MorningOn; MorningDay = [string]$script:MorningDay; UiScale = [int]$script:UiScale; Pinned = [bool]$script:Pinned }
         $json = $s | ConvertTo-Json -Depth 5
         Write-FileAtomic $script:SettingsFile $json
     } catch { Write-Log ('Save-Settings: ' + $_.Exception.Message) }
@@ -492,83 +767,125 @@ function Find-TaskById([string]$id) {
     return @($script:Tasks | Where-Object { $_.Id -eq $id } | Select-Object -First 1)
 }
 
-function Write-Chime([string]$path, [double[]]$freqs, [double[]]$durs) {
-    if (Test-Path -LiteralPath $path) { return }
-    try {
-        $rate = 44100
-        $data = New-Object System.Collections.Generic.List[byte]
-        function Add-Tone([double]$freq, [double]$dur) {
-            $n = [int]($rate * $dur)
-            for ($i = 0; $i -lt $n; $i++) {
-                $atk = [math]::Min(1.0, ($i / ($rate * 0.012)))
-                $rel = [math]::Min(1.0, (($n - $i) / ($rate * 0.03)))
-                $env = $atk * $rel
-                $v = [math]::Sin(2 * [math]::PI * $freq * $i / $rate) * 12000 * $env
-                if ($v -gt 32767) { $v = 32767 }
-                if ($v -lt -32768) { $v = -32768 }
-                $b = [System.BitConverter]::GetBytes([int16]$v)
-                $data.Add($b[0]); $data.Add($b[1])
+# Every sound is computed here, so no recording is shipped or downloaded. Each note is a
+# sum of soft partials that fade at their own pace, as in a real instrument, with a light
+# room echo. All sounds are brought to the same loudness, and none starts or ends abruptly.
+try {
+    Add-Type -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.IO;
+public static class DailyTasksSynth {
+    const int Rate = 44100;
+    // notes: frequency, start, gain. partials: ratio, amplitude, fade in seconds.
+    public static double[] Render(double[] notes, double[] partials, double attack, double length, double wet) {
+        int n = (int)(Rate * length);
+        double[] dry = new double[n];
+        for (int k = 0; k + 2 < notes.Length; k += 3) {
+            int from = (int)(notes[k + 1] * Rate);
+            for (int p = 0; p + 2 < partials.Length; p += 3) {
+                double f = notes[k] * partials[p];
+                if (f > 9000) continue;
+                double amp = notes[k + 2] * partials[p + 1];
+                // Low notes ring longer than high ones.
+                double fade = partials[p + 2] * Math.Pow(440.0 / notes[k], 0.35);
+                double step = 2 * Math.PI * f / Rate;
+                for (int i = from; i < n; i++) {
+                    double t = (i - from) / (double)Rate;
+                    double rise = t < attack ? 0.5 - 0.5 * Math.Cos(Math.PI * t / attack) : 1;
+                    dry[i] += amp * rise * Math.Exp(-t / fade) * Math.Sin(step * (i - from));
+                }
             }
         }
-        function Add-Gap([double]$dur) {
-            $n = [int]($rate * $dur)
-            for ($i = 0; $i -lt $n; $i++) { $data.Add(0); $data.Add(0) }
+        double[] room = new double[n];
+        foreach (int delay in new int[] { 1557, 1617, 1491, 1422 }) {
+            double[] line = new double[delay];
+            double low = 0;
+            for (int i = 0, j = 0; i < n; i++, j = (j + 1) % delay) {
+                double y = line[j];
+                low = y * 0.6 + low * 0.4;
+                line[j] = dry[i] + low * 0.8;
+                room[i] += y * 0.25;
+            }
         }
-        for ($i = 0; $i -lt $freqs.Count; $i++) {
-            Add-Tone $freqs[$i] $durs[$i]
-            if ($i -lt ($freqs.Count - 1)) { Add-Gap 0.04 }
+        foreach (int delay in new int[] { 556, 225 }) {
+            double[] line = new double[delay];
+            for (int i = 0, j = 0; i < n; i++, j = (j + 1) % delay) {
+                double y = line[j], x = room[i];
+                line[j] = x + y * 0.5;
+                room[i] = y - x * 0.5;
+            }
         }
-        $dataLen = $data.Count
-        $ms = New-Object System.IO.MemoryStream
-        $w = New-Object System.IO.BinaryWriter($ms)
-        $w.Write([byte[]]@(0x52, 0x49, 0x46, 0x46))
-        $w.Write([int32](36 + $dataLen))
-        $w.Write([byte[]]@(0x57, 0x41, 0x56, 0x45))
-        $w.Write([byte[]]@(0x66, 0x6D, 0x74, 0x20))
-        $w.Write([int32]16)
-        $w.Write([int16]1)
-        $w.Write([int16]1)
-        $w.Write([int32]$rate)
-        $w.Write([int32]($rate * 2))
-        $w.Write([int16]2)
-        $w.Write([int16]16)
-        $w.Write([byte[]]@(0x64, 0x61, 0x74, 0x61))
-        $w.Write([int32]$dataLen)
-        $w.Write($data.ToArray())
-        $w.Flush()
-        [System.IO.File]::WriteAllBytes($path, $ms.ToArray())
-        $w.Dispose()
-        $ms.Dispose()
-    } catch {}
+        double peak = 0, loud = 0, sum = 0;
+        int window = Rate * 2 / 5, tail = Rate * 3 / 10;
+        for (int i = 0; i < n; i++) {
+            dry[i] = dry[i] * (1 - wet) + room[i] * wet;
+            if (i >= n - tail) dry[i] *= 0.5 + 0.5 * Math.Cos(Math.PI * (i - (n - tail)) / (double)tail);
+            peak = Math.Max(peak, Math.Abs(dry[i]));
+            sum += dry[i] * dry[i];
+            if (i >= window) sum -= dry[i - window] * dry[i - window];
+            loud = Math.Max(loud, sum);
+        }
+        double gain = Math.Min(0.13 / Math.Sqrt(loud / window), 0.6 / peak);
+        for (int i = 0; i < n; i++) dry[i] *= gain;
+        return dry;
+    }
+    public static void Write(string path, double[] notes, double[] partials, double attack, double length, double wet) {
+        double[] v = Render(notes, partials, attack, length, wet);
+        MemoryStream ms = new MemoryStream();
+        BinaryWriter w = new BinaryWriter(ms);
+        w.Write(0x46464952); w.Write(36 + v.Length * 2); w.Write(0x45564157);
+        w.Write(0x20746D66); w.Write(16); w.Write((short)1); w.Write((short)1); w.Write(Rate); w.Write(Rate * 2); w.Write((short)2); w.Write((short)16);
+        w.Write(0x61746164); w.Write(v.Length * 2);
+        foreach (double x in v) w.Write((short)Math.Round(x * 32767));
+        w.Flush();
+        File.WriteAllBytes(path, ms.ToArray());
+    }
+}
+"@
+} catch {}
+
+$script:Instruments = @{
+    bell = @{ Attack = 0.006; Partials = @(1, 1, 0.9, 2, 0.28, 0.55, 3, 0.1, 0.3, 4.16, 0.04, 0.15) }
+    wood = @{ Attack = 0.004; Partials = @(1, 1, 0.34, 2, 0.06, 0.2, 3.98, 0.12, 0.07) }
+    harp = @{ Attack = 0.005; Partials = @(1, 1, 0.75, 2, 0.36, 0.4, 3, 0.16, 0.22, 4, 0.07, 0.13, 5, 0.03, 0.08) }
+    glass = @{ Attack = 0.012; Partials = @(1, 1, 0.8, 2, 0.1, 0.4, 3, 0.02, 0.2) }
+    pad = @{ Attack = 0.11; Partials = @(1, 0.6, 0.95, 1.003, 0.6, 0.95, 2, 0.14, 0.6, 3, 0.04, 0.4) }
 }
 
-# Sound profiles for notification alerts. Each profile is synthesized locally by
-# Write-Chime into sounds\<id>.wav - no external audio files are shipped or downloaded.
-# Playback goes through MediaPlayer (WPF) so the user-selected volume applies.
 function Get-SoundProfiles {
     return @(
-        [pscustomobject]@{ Id = 'wind';      Name = 'רוח רגועה';   Freqs = @(523.25, 659.25, 783.99);            Durs = @(0.22, 0.22, 0.52) }
-        [pscustomobject]@{ Id = 'chime';     Name = 'פעמון עדין';  Freqs = @(783.99, 1046.5);                    Durs = @(0.25, 0.55) }
-        [pscustomobject]@{ Id = 'marimba';   Name = 'מרימבה';      Freqs = @(659.25, 880.0, 1174.66);            Durs = @(0.16, 0.16, 0.42) }
-        [pscustomobject]@{ Id = 'drops';     Name = 'טיפות מים';   Freqs = @(1174.66, 1567.98);                  Durs = @(0.14, 0.4) }
-        [pscustomobject]@{ Id = 'pulse';     Name = 'פעימה רכה';   Freqs = @(440.0, 554.37);                     Durs = @(0.18, 0.5) }
-        [pscustomobject]@{ Id = 'dream';     Name = 'חלום';        Freqs = @(587.33, 739.99, 880.0, 1174.66);    Durs = @(0.18, 0.18, 0.18, 0.5) }
-        [pscustomobject]@{ Id = 'sunrise';   Name = 'זריחה';       Freqs = @(523.25, 659.25, 987.77);            Durs = @(0.2, 0.2, 0.6) }
-        [pscustomobject]@{ Id = 'bells';     Name = 'צלילי פעמונים'; Freqs = @(1046.5, 1318.51, 1567.98);        Durs = @(0.13, 0.13, 0.45) }
-        [pscustomobject]@{ Id = 'bloom';     Name = 'פריחה';       Freqs = @(659.25, 783.99, 987.77);            Durs = @(0.18, 0.18, 0.55) }
-        [pscustomobject]@{ Id = 'horizon';   Name = 'אופק';        Freqs = @(440.0, 659.25, 880.0);              Durs = @(0.22, 0.22, 0.6) }
-        [pscustomobject]@{ Id = 'default';   Name = 'ברירת מחדל (ישנה)'; Freqs = @(880, 1318.51, 1567.98);       Durs = @(0.12, 0.22, 0.35) }
-        [pscustomobject]@{ Id = 'crystal';   Name = 'גביש';        Freqs = @(1318.51, 1760.0);                   Durs = @(0.12, 0.5) }
-        [pscustomobject]@{ Id = 'gentle';    Name = 'עדין מאוד';   Freqs = @(392.0, 523.25);                     Durs = @(0.25, 0.6) }
+        [pscustomobject]@{ Id = 'chime';   Name = 'פעמון רך';   Kind = 'bell';  Length = 2.6; Notes = @(523.25, 0, 0.8, 783.99, 0.24, 1) }
+        [pscustomobject]@{ Id = 'harp';    Name = 'נבל';        Kind = 'harp';  Length = 2.6; Notes = @(261.63, 0, 0.7, 392, 0.1, 0.75, 523.25, 0.2, 0.8, 659.26, 0.3, 0.9, 783.99, 0.42, 0.9) }
+        [pscustomobject]@{ Id = 'marimba'; Name = 'מרימבה';     Kind = 'wood';  Length = 1.8; Notes = @(392, 0, 0.9, 523.25, 0.15, 0.9, 659.26, 0.3, 1, 523.25, 0.52, 0.7) }
+        [pscustomobject]@{ Id = 'dream';   Name = 'חלום';       Kind = 'pad';   Length = 3.0; Notes = @(349.23, 0, 0.8, 440, 0.18, 0.8, 523.25, 0.36, 0.8, 659.26, 0.54, 0.8) }
+        [pscustomobject]@{ Id = 'sunrise'; Name = 'זריחה';      Kind = 'pad';   Length = 3.0; Notes = @(261.63, 0, 0.9, 392, 0.3, 0.8, 659.26, 0.6, 0.8) }
+        [pscustomobject]@{ Id = 'bells';   Name = 'שלושה פעמונים'; Kind = 'bell'; Length = 2.8; Notes = @(783.99, 0, 0.8, 659.26, 0.26, 0.8, 523.25, 0.52, 1) }
+        [pscustomobject]@{ Id = 'drops';   Name = 'טיפות';      Kind = 'glass'; Length = 2.2; Notes = @(880, 0, 0.8, 659.26, 0.2, 0.8, 739.99, 0.4, 0.9) }
+        [pscustomobject]@{ Id = 'gentle';  Name = 'עדין מאוד';  Kind = 'glass'; Length = 2.4; Notes = @(392, 0, 0.8, 523.25, 0.34, 0.8) }
     )
 }
+$script:SuccessProfile = [pscustomobject]@{ Id = 'success'; Kind = 'harp'; Length = 2.6; Notes = @(523.25, 0, 0.8, 659.26, 0.11, 0.8, 783.99, 0.22, 0.9, 1046.5, 0.36, 0.9) }
 
-function Ensure-SoundFile {
-    Write-Chime (Join-Path $PSScriptRoot 'sound.wav') @(880, 1318.51, 1567.98) @(0.12, 0.22, 0.35)
+# The number changes whenever the sounds do, so files of older versions are not played.
+function Get-SoundPath([string]$id) {
+    return Join-Path (Join-Path $PSScriptRoot 'sounds') "$id-2.wav"
 }
 
-function Ensure-SuccessSound {
-    Write-Chime (Join-Path $PSScriptRoot 'success.wav') @(523.25, 659.25, 783.99, 1046.5) @(0.09, 0.09, 0.09, 0.35)
+function Ensure-AllSounds {
+    try {
+        $dir = Join-Path $PSScriptRoot 'sounds'
+        [void][System.IO.Directory]::CreateDirectory($dir)
+        foreach ($p in @(Get-SoundProfiles) + $script:SuccessProfile) {
+            $path = Get-SoundPath $p.Id
+            if (Test-Path -LiteralPath $path) { continue }
+            $kind = $script:Instruments[$p.Kind]
+            [DailyTasksSynth]::Write($path, [double[]]$p.Notes, [double[]]$kind.Partials, $kind.Attack, $p.Length, 0.22)
+        }
+        foreach ($old in 'wind', 'chime', 'marimba', 'drops', 'pulse', 'dream', 'sunrise', 'bells', 'bloom', 'horizon', 'default', 'crystal', 'gentle') {
+            [System.IO.File]::Delete((Join-Path $dir "$old.wav"))
+        }
+        foreach ($old in 'sound', 'success') { [System.IO.File]::Delete((Join-Path $PSScriptRoot "$old.wav")) }
+    } catch { Write-Log ('Ensure-AllSounds: ' + $_.Exception.Message) }
 }
 
 function Play-WavFile([string]$path) {
@@ -583,18 +900,6 @@ function Play-WavFile([string]$path) {
             $script:SoundPlayers.RemoveAt(0)
         }
     } catch {}
-}
-
-# Generates every known sound profile in sounds\ (new profiles from future versions
-# are created on demand here; the legacy sound.wav stays for the success chime).
-function Ensure-AllSounds {
-    try {
-        $dir = Join-Path $PSScriptRoot 'sounds'
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        foreach ($p in Get-SoundProfiles) {
-            Write-Chime (Join-Path $dir ($p.Id + '.wav')) $p.Freqs $p.Durs
-        }
-    } catch { Write-Log ('Ensure-AllSounds: ' + $_.Exception.Message) }
 }
 
 # WPF MediaPlayer gives real volume control (0..1) which SoundPlayer cannot do.
@@ -617,8 +922,8 @@ function Play-NotifySound([string]$soundId) {
     try {
         $id = [string]$soundId
         $ids = @(Get-SoundProfiles | ForEach-Object { $_.Id })
-        if ($ids -notcontains $id) { $id = 'chime' }
-        $wav = Join-Path (Join-Path $PSScriptRoot 'sounds') ($id + '.wav')
+        if ($ids -notcontains $id -and $id -ne 'success') { $id = 'chime' }
+        $wav = Get-SoundPath $id
         if (-not (Test-Path -LiteralPath $wav)) { Ensure-AllSounds }
         $p = Get-NotifyPlayer
         if ($null -eq $p) {
@@ -642,8 +947,7 @@ function Play-TaskSound {
 }
 
 function Play-SuccessSound {
-    $wav = Join-Path $PSScriptRoot 'success.wav'
-    if (Test-Path -LiteralPath $wav) { Play-WavFile $wav }
+    Play-NotifySound 'success'
 }
 
 function Get-Streak {
@@ -712,7 +1016,7 @@ function Ensure-AutoStartArgs {
 
 function Get-TaskDate($t) {
     $d = [datetime]::MinValue
-    if ([datetime]::TryParseExact([string]$t.Date, 'yyyy-MM-dd', $null, 'None', [ref]$d)) { return $d }
+    if ([datetime]::TryParseExact([string]$t.Date, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$d)) { return $d }
     return $null
 }
 
@@ -721,6 +1025,10 @@ function Test-TaskOnDate($t, [datetime]$day) {
     if ($t.Repeat -eq 'Someday') { return $false }
     if (@($t.Skipped).Count -gt 0 -and @($t.Skipped) -contains $day.ToString('yyyy-MM-dd')) { return $false }
     if ($t.Repeat -eq 'Weekly') { return (@($t.Days) -contains [int]$day.DayOfWeek) }
+    if ($t.Repeat -like 'Hebrew*') {
+        $start = Get-TaskDate $t
+        return $null -ne $start -and $day.Date -ge $start -and (Test-HebrewOnDate $t $day.Date)
+    }
     if (@('Once', 'Monthly', 'Yearly', 'Interval') -notcontains $t.Repeat) { return $true }
     $start = Get-TaskDate $t
     if ($null -eq $start) { return $false }
@@ -847,10 +1155,13 @@ function New-TaskView($t, $today, [bool]$isToday) {
         'Yearly' { $repeatLabel = "כל שנה ב-$((Get-TaskDate $t).ToString('d.M'))" }
         'Interval' { $repeatLabel = "כל $($t.Every) ימים" }
         'Someday' { $repeatLabel = '' }
+        'HebrewMonthly' { $repeatLabel = 'כל חודש עברי, ' + (Format-HebrewNumber (Get-HebrewDate (Get-TaskDate $t)).Day) }
+        'HebrewYearly' { $repeatLabel = 'כל שנה, ' + (Format-HebrewDate (Get-TaskDate $t)) }
         default { $repeatLabel = $t.Repeat }
     }
     $overdue = Test-Overdue $t
     if ($overdue) { $repeatLabel = 'מתאריך ' + (Get-TaskDate $t).ToString('d.M') }
+    elseif ($script:HebrewOn -and $t.Repeat -eq 'Once' -and -not $isToday) { $repeatLabel += ', ' + (Get-TaskDate $t).ToString('d.M') + ', ' + (Format-HebrewDate (Get-TaskDate $t)) }
     # Long notes are shortened on the card; the dialog shows them in full.
     $links = @(Get-Links ($t.Title + ' ' + $t.Description))
     $note = ([string]$t.Description -replace 'https?://[^\s<>"]+', '' -replace '\s+', ' ').Trim()
@@ -951,7 +1262,12 @@ function Refresh-List {
     if ($null -eq $script:TaskList) { return }
     try {
         # The app stays open for days, so the date in the header follows the clock.
-        $script:TopDate.Text = (Get-Date).ToString('dddd, d בMMMM', (New-Object System.Globalization.CultureInfo('he-IL')))
+        $now = Get-Date
+        $he = New-Object System.Globalization.CultureInfo('he-IL')
+        if ($script:HebrewOn) {
+            $script:TopDate.Text = $now.ToString('dddd, ', $he) + (Format-HebrewDate $now) + ' · ' + $now.ToString('d בMMMM', $he)
+            $script:TopDate.ToolTip = (Format-HebrewDate $now -Year) + "`nמהערב, אחרי השקיעה: " + (Format-HebrewDate $now.AddDays(1) -Year)
+        } else { $script:TopDate.Text = $now.ToString('dddd, d בMMMM', $he); $script:TopDate.ToolTip = $null }
         $today = Get-TodayStr
         $todayD = (Get-Date).Date
         $fromD = $todayD; $toD = $todayD
@@ -1094,6 +1410,15 @@ function Undo-Remove {
     Hide-UndoBar
     if ($null -eq $u) { return }
     if ($u.Skip) { Resume-Day $u.Skip $u.Day; return }
+    if ($u.All) {
+        # Tasks added since then stay.
+        $script:Tasks = @($u.All) + @($script:Tasks)
+        $script:TodoistHidden = @($u.Hidden)
+        Save-Tasks
+        Save-Settings
+        Refresh-List
+        return
+    }
     $list = [System.Collections.ArrayList]@($script:Tasks)
     $list.Insert([math]::Min($u.Index, $list.Count), $u.Task)
     $script:Tasks = @($list.ToArray())
@@ -1315,7 +1640,9 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     $repeatBox.Items.Add('שנתי') > $null
     $repeatBox.Items.Add('כל כמה ימים') > $null
     $repeatBox.Items.Add('מתישהו (בלי תאריך)') > $null
-    $repeatKinds = @('Daily', 'Weekly', 'Once', 'Monthly', 'Yearly', 'Interval', 'Someday')
+    $repeatBox.Items.Add('חודשי עברי') > $null
+    $repeatBox.Items.Add('שנתי עברי') > $null
+    $repeatKinds = @('Daily', 'Weekly', 'Once', 'Monthly', 'Yearly', 'Interval', 'Someday', 'HebrewMonthly', 'HebrewYearly')
     if ($null -ne $source) {
         $repeatBox.SelectedIndex = [math]::Max(0, [array]::IndexOf($repeatKinds, [string]$source.Repeat))
     } else {
@@ -1381,6 +1708,99 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     $first[1].Children.Add($dateLabel) > $null
     $first[1].Children.Add($onceDate) > $null
 
+    # The same day in Hebrew letters. Changing either side changes the other.
+    $hebLabel = New-FieldLabel 'תאריך עברי'
+    $hebRow = New-Object System.Windows.Controls.Grid
+    foreach ($w in 10, 14, 13) {
+        $col = New-Object System.Windows.Controls.ColumnDefinition
+        $col.Width = New-Object System.Windows.GridLength($w, [System.Windows.GridUnitType]::Star)
+        $hebRow.ColumnDefinitions.Add($col) > $null
+    }
+    $hebBoxes = @(for ($i = 0; $i -lt 3; $i++) {
+        $box = New-Object System.Windows.Controls.ComboBox
+        $box.FontSize = 14
+        $box.Height = 38
+        if ($i -lt 2) { $box.Margin = New-Object System.Windows.Thickness(0, 0, 6, 0) }
+        [System.Windows.Controls.Grid]::SetColumn($box, $i)
+        $hebRow.Children.Add($box) > $null
+        $box
+    })
+    $hebNote = New-Object System.Windows.Controls.TextBlock
+    $hebNote.FontSize = 12.5
+    $hebNote.TextWrapping = 'Wrap'
+    $hebNote.Foreground = Get-Brush '#6B7280'
+    $hebNote.Margin = New-Object System.Windows.Thickness(0, 6, 0, 0)
+    $adarLabel = New-FieldLabel 'בשנה מעוברת'
+    $adarBox = New-Object System.Windows.Controls.ComboBox
+    foreach ($x in 'באדר א׳', 'באדר ב׳', 'בשני החודשים') { $adarBox.Items.Add($x) > $null }
+    $shortLabel = New-FieldLabel 'כשאין ל׳ בחודש'
+    $shortBox = New-Object System.Windows.Controls.ComboBox
+    foreach ($x in 'בכ״ט, היום האחרון בחודש', 'בא׳ בחודש שאחריו') { $shortBox.Items.Add($x) > $null }
+    foreach ($box in $adarBox, $shortBox) { $box.FontSize = 14; $box.Height = 38 }
+    $adarBox.SelectedIndex = 1
+    $shortBox.SelectedIndex = 0
+    if ($null -ne $source) {
+        if (@(1, 2, 3) -contains $source.HebrewAdar) { $adarBox.SelectedIndex = [int]$source.HebrewAdar - 1 }
+        if ($source.HebrewShort -eq 'next') { $shortBox.SelectedIndex = 1 }
+    }
+    foreach ($x in $hebLabel, $hebRow, $hebNote, $adarLabel, $adarBox, $shortLabel, $shortBox) { $fieldsPanel.Children.Add($x) > $null }
+
+    $script:HebSync = $false
+    function Add-HebrewItem($box, [string]$text, [int]$value, [int]$selected) {
+        $item = New-Object System.Windows.Controls.ComboBoxItem
+        $item.Content = $text
+        $item.Tag = $value
+        $box.Items.Add($item) > $null
+        if ($value -eq $selected) { $box.SelectedItem = $item }
+    }
+    # Fills the three lists for the chosen Gregorian day.
+    function Update-HebrewRow {
+        if ($script:HebSync) { return }
+        $script:HebSync = $true
+        try {
+            foreach ($box in $hebBoxes) { $box.Items.Clear() }
+            $h = if ($null -ne $onceDate.SelectedDate) { Get-HebrewDate $onceDate.SelectedDate } else { $null }
+            if ($null -ne $h) {
+                $length = $script:HebCal.GetDaysInMonth($h.Year, (Get-HebrewMonthNumber $h.Year $h.Month))
+                for ($i = 1; $i -le $length; $i++) { Add-HebrewItem $hebBoxes[0] (Format-HebrewNumber $i) $i $h.Day }
+                foreach ($m in 1, 2, 3, 4, 5, 14, 6, 7, 8, 9, 10, 11, 12, 13) {
+                    if ((Get-HebrewMonthNumber $h.Year $m) -gt 0) { Add-HebrewItem $hebBoxes[1] $script:HebMonths[$m] $m $h.Month }
+                }
+                $this_year = (Get-HebrewDate (Get-Date)).Year
+                for ($y = [math]::Min($h.Year, $this_year - 120); $y -le [math]::Max($h.Year, $this_year + 10); $y++) { Add-HebrewItem $hebBoxes[2] (Format-HebrewNumber $y) $y $h.Year }
+            }
+        } finally { $script:HebSync = $false }
+        Update-HebrewNote
+    }
+    function Read-HebrewRow {
+        if ($script:HebSync -or @($hebBoxes | Where-Object { $null -eq $_.SelectedItem }).Count -gt 0) { return }
+        $day = [int]$hebBoxes[0].SelectedItem.Tag; $month = [int]$hebBoxes[1].SelectedItem.Tag; $year = [int]$hebBoxes[2].SelectedItem.Tag
+        # Adar changes its name between regular and leap years.
+        if ((Get-HebrewMonthNumber $year $month) -eq 0) { $month = if ($month -eq 14) { 7 } else { 14 } }
+        $d = ConvertFrom-HebrewDate $year $month $day
+        if ($null -eq $d) { $d = ConvertFrom-HebrewDate $year $month 29 }
+        if ($null -ne $d) { $onceDate.SelectedDate = $d }
+    }
+    # Shows the choices only when they matter, and the next real days.
+    function Update-HebrewNote {
+        $kind = [string]$repeatKinds[$repeatBox.SelectedIndex]
+        $h = if ($null -ne $onceDate.SelectedDate) { Get-HebrewDate $onceDate.SelectedDate } else { $null }
+        $on = $kind -like 'Hebrew*' -and $null -ne $h
+        $adar = if ($on -and $kind -eq 'HebrewYearly' -and $h.Month -eq 14) { 'Visible' } else { 'Collapsed' }
+        $adarLabel.Visibility = $adar; $adarBox.Visibility = $adar
+        $short = if ($on -and $h.Day -eq 30) { 'Visible' } else { 'Collapsed' }
+        $shortLabel.Visibility = $short; $shortBox.Visibility = $short
+        $hebNote.Visibility = if ($on) { 'Visible' } else { 'Collapsed' }
+        if (-not $on) { return }
+        $probe = [pscustomobject]@{ Repeat = $kind; Date = $onceDate.SelectedDate.ToString('yyyy-MM-dd'); HebrewAdar = $adarBox.SelectedIndex + 1; HebrewShort = @('last', 'next')[$shortBox.SelectedIndex] }
+        $next = @(Get-HebrewDays $probe (Get-Date).Date 3)
+        $hebNote.Text = 'המועדים הבאים: ' + (($next | ForEach-Object { $_.ToString('d.M.yyyy') }) -join ', ') + "`nההתראה היא ביום עצמו. לתזכורת מהערב שלפניו, בחרו ""יום לפני""."
+        if ($adar -eq 'Visible' -or $short -eq 'Visible') { $hebNote.Text += "`nהמנהגים בזה שונים. בחרו לפי מנהגכם." }
+    }
+    $onceDate.Add_SelectedDateChanged({ Update-HebrewRow })
+    foreach ($box in $hebBoxes) { $box.Add_SelectionChanged({ Read-HebrewRow }) }
+    foreach ($box in $adarBox, $shortBox) { $box.Add_SelectionChanged({ Update-HebrewNote }) }
+
     $second = New-FieldPair $fieldsPanel
     $second[0].Children.Add((New-FieldLabel 'חזרה')) > $null
     $second[0].Children.Add($repeatBox) > $null
@@ -1428,13 +1848,17 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
         $first[0].Visibility = $dated
         $second[1].Visibility = $dated
         $notifyRow.Visibility = $dated
-        if ($kind -ge 2 -and $kind -le 5) {
+        $isHebrew = $kind -ge 7
+        $hebShown = if ($isHebrew -or ($script:HebrewOn -and $kind -ge 2 -and $kind -le 5)) { 'Visible' } else { 'Collapsed' }
+        $hebLabel.Visibility = $hebShown; $hebRow.Visibility = $hebShown
+        if (($kind -ge 2 -and $kind -le 5) -or $isHebrew) {
             $onceDate.Visibility = 'Visible'; $dateLabel.Visibility = 'Visible'
             $dateLabel.Text = if ($kind -eq 2) { 'תאריך' } else { 'החל מתאריך' }
         }
     }
     Update-RepeatRows
-    $repeatBox.Add_SelectionChanged({ Update-RepeatRows })
+    Update-HebrewRow
+    $repeatBox.Add_SelectionChanged({ Update-RepeatRows; Update-HebrewNote })
 
     $outer.Children.Add((New-FieldLabel 'מה צריך לעשות?')) > $null
 
@@ -1611,6 +2035,9 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
             $prevDate = [string]$t.Date
             $t.Time = $timeStr
             $prevRepeat = [string]$t.Repeat
+            $prevRule = "$($t.HebrewAdar)/$($t.HebrewShort)"
+            $t.HebrewAdar = $adarBox.SelectedIndex + 1
+            $t.HebrewShort = @('last', 'next')[$shortBox.SelectedIndex]
             $t.Repeat = $repeat
             $t | Add-Member -NotePropertyName Every -NotePropertyValue $every -Force
             if (-not $noteBox.IsReadOnly -and ($null -eq $existing -or $i -eq 0)) { $t.Description = $noteBox.Text.Trim() -replace "`r`n", "`n" }
@@ -1628,6 +2055,7 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
                 ($prevTime -ne [string]$t.Time) -or
                 ($prevRemind -ne [int]$remind) -or
                 ($prevRepeat -ne $repeat) -or
+                ($repeat -like 'Hebrew*' -and $prevRule -ne "$($t.HebrewAdar)/$($t.HebrewShort)") -or
                 ($repeat -ne 'Daily' -and $repeat -ne 'Weekly' -and $prevDate -ne [string]$t.Date)
             )
             $t.RemindBefore = $remind
@@ -1693,6 +2121,15 @@ function ConvertFrom-QuickText([string]$text) {
     if (($m = Take '(?:^|\s)#([^\s#]+)').Success) { $category = $m.Groups[1].Value.Replace('_', ' ') }
     $important = (Take '(?:^|\s)!+(?=\s|$)').Success
 
+    $hebrew = Find-HebrewDate $script:QuickRest
+    $hebrewDay = $null
+    if ($null -ne $hebrew) {
+        $from = $today
+        if (($null -ne $ts -and $now -ge $today.Add($ts)) -or ($null -eq $ts -and $now.Hour -ge 9)) { $from = $today.AddDays(1) }
+        $hebrewDay = Resolve-HebrewDate $hebrew $from
+        if ($null -ne $hebrewDay) { [void](Take ([regex]::Escape($hebrew.Text))) }
+    }
+
     $repeat = 'Once'; $days = @(); $every = 0; $date = $null
     if ((Take '\bמתישהו\b').Success) { $repeat = 'Someday' }
     elseif (($m = Take ('\bב?כל\s+יום\s+' + $dayPattern)).Success) { $repeat = 'Weekly'; $days = @([array]::IndexOf($names, $m.Groups[1].Value)) }
@@ -1701,10 +2138,15 @@ function ConvertFrom-QuickText([string]$text) {
     elseif (($m = Take '\bב?כל\s+([2-9]|[1-9]\d{1,2})\s+ימים\b').Success) { $repeat = 'Interval'; $every = [int]$m.Groups[1].Value }
     elseif ((Take '\bב?כל\s+יום\b').Success) { $repeat = 'Daily' }
     elseif ((Take '\bב?כל\s+שבוע\b').Success) { $repeat = 'Weekly' }
+    elseif ((Take '\bב?כל\s+חודש\s+עברי\b').Success) { $repeat = 'HebrewMonthly' }
     elseif ((Take '\bב?כל\s+חודש\b').Success) { $repeat = 'Monthly' }
     elseif ((Take '\bב?כל\s+שנה\b').Success) { $repeat = 'Yearly' }
 
-    if ($repeat -ne 'Daily' -and $repeat -ne 'Someday' -and $days.Count -eq 0) {
+    if ($null -ne $hebrewDay -and @('Once', 'Monthly', 'Yearly', 'HebrewMonthly') -contains $repeat) {
+        $date = $hebrewDay
+        if ($repeat -eq 'Monthly') { $repeat = 'HebrewMonthly' } elseif ($repeat -eq 'Yearly') { $repeat = 'HebrewYearly' }
+    }
+    elseif ($repeat -ne 'Daily' -and $repeat -ne 'Someday' -and $days.Count -eq 0) {
         $dow = -1
         if ((Take '\bל?מחרתיים\b').Success) { $date = $today.AddDays(2) }
         elseif ((Take '\bל?מחר\b').Success) { $date = $today.AddDays(1) }
@@ -1778,11 +2220,13 @@ function Get-QuickSummary([string]$text) {
         'Weekly' { 'כל יום ' + $names[$q.Days[0]] }
         'Monthly' { 'כל חודש' }
         'Yearly' { 'כל שנה' }
+        'HebrewMonthly' { 'כל חודש עברי, ' + (Format-HebrewNumber (Get-HebrewDate (Get-TaskDate $q)).Day) }
+        'HebrewYearly' { 'כל שנה, ' + (Format-HebrewDate (Get-TaskDate $q)) }
         'Interval' { "כל $($q.Every) ימים" }
         default {
             if ($q.Date -eq (Get-TodayStr)) { 'היום' }
             elseif ($q.Date -eq (Get-Date).AddDays(1).ToString('yyyy-MM-dd')) { 'מחר' }
-            else { $d = Get-TaskDate $q; "יום $($names[[int]$d.DayOfWeek]) $($d.ToString('d.M'))" }
+            else { $d = Get-TaskDate $q; "יום $($names[[int]$d.DayOfWeek]) $($d.ToString('d.M'))" + $(if ($script:HebrewOn) { ', ' + (Format-HebrewDate $d) }) }
         }
     }
     if ($q.Repeat -ne 'Someday') { $when += ' ' + $q.Time }
@@ -2540,7 +2984,16 @@ function Update-MonthView {
         [System.Windows.Controls.DockPanel]::SetDock($b, $n[0])
         $nav.Children.Add($b) > $null
     }
-    $name = New-Text $script:MonthFirst.ToString('MMMM yyyy', $he) 15 'TEXT' 'SemiBold'
+    $title = $script:MonthFirst.ToString('MMMM yyyy', $he)
+    if ($script:HebrewOn) {
+        $a = Get-HebrewDate $script:MonthFirst; $b = Get-HebrewDate $script:MonthFirst.AddMonths(1).AddDays(-1)
+        if ($null -ne $a -and $null -ne $b) {
+            $names = @($a.Month, $b.Month | Select-Object -Unique | ForEach-Object { $script:HebMonths[$_] }) -join '-'
+            $title += "`n$names " + (@($a.Year, $b.Year | Select-Object -Unique | ForEach-Object { Format-HebrewNumber $_ }) -join '-')
+        }
+    }
+    $name = New-Text $title 15 'TEXT' 'SemiBold'
+    $name.TextAlignment = 'Center'
     $name.HorizontalAlignment = 'Center'
     $name.VerticalAlignment = 'Center'
     $nav.Children.Add($name) > $null
@@ -2564,6 +3017,17 @@ function Update-MonthView {
         $dot = New-Text $(if ($n) { [string]$n } else { ' ' }) 10 'ACCENT' 'SemiBold'
         if ($d -eq (Get-Date).Date) { $num.Foreground = Get-Brush $script:ThemeTokens['ACCENT'] }
         if ($picked) { $num.Foreground = Get-Brush '#FFFFFF'; $dot.Foreground = Get-Brush '#FFFFFF' }
+        if ($script:HebrewOn) {
+            $h = Get-HebrewDate $d
+            if ($null -ne $h) {
+                $run = New-Object System.Windows.Documents.Run(' ' + (Format-HebrewNumber $h.Day))
+                $run.FontSize = 10
+                $run.FontWeight = 'Normal'
+                if (-not $picked) { $run.Foreground = Get-Brush $script:ThemeTokens['MUT'] }
+                $num.Inlines.Add($run)
+            }
+            $num.TextWrapping = 'NoWrap'
+        }
         foreach ($x in $num, $dot) { $x.HorizontalAlignment = 'Center'; $cell.Children.Add($x) > $null }
         $b = New-Object System.Windows.Controls.Button
         $b.Content = $cell
@@ -2578,7 +3042,7 @@ function Update-MonthView {
     }
     $box.Children.Add($grid) > $null
 
-    $title = New-Text $script:MonthDay.ToString('dddd, d בMMMM', $he) 13 'TEXT' 'SemiBold'
+    $title = New-Text ($script:MonthDay.ToString('dddd, d בMMMM', $he) + $(if ($script:HebrewOn) { ' · ' + (Format-HebrewDate $script:MonthDay -Year) })) 13 'TEXT' 'SemiBold'
     $title.Margin = New-Object System.Windows.Thickness(0, 10, 0, 4)
     $box.Children.Add($title) > $null
     $list = New-Object System.Windows.Controls.StackPanel
@@ -3415,6 +3879,13 @@ function Import-IcsText([string]$text) {
 
         $uid = [string]$v['UID']
         if (-not $uid) { $uid = "$title|$($v[$startKey])" }
+        $rule = [regex]::Match([string]$v['X-DAILYTASKS-HEBREW'], '^(HebrewMonthly|HebrewYearly)/(\d{4}-\d{2}-\d{2})/([123])/(last|next)$')
+        if ($rule.Success) {
+            $repeat = $rule.Groups[1].Value
+            $uid = $uid -replace '-\d{8}$', ''
+            # The other days of a task that was just added.
+            if (@($script:Tasks | Where-Object { $_.ExternalId -eq "ics:$uid" }).Count -gt 0) { continue }
+        }
         $known = @($script:Tasks | Where-Object { $_.ExternalId -eq "ics:$uid" -or "dailytasks-$($_.Id)" -eq $uid })
         if ($known.Count -gt 0) { $skipped++; continue }
 
@@ -3424,6 +3895,7 @@ function Import-IcsText([string]$text) {
         $task = New-ImportedTask "ics:$uid" $title $desc $time $repeat $days $when.When.ToString('yyyy-MM-dd') $when.HasTime $remind
         $task.Every = $every
         Add-MissingFields $task
+        if ($rule.Success) { $task.Date = $rule.Groups[2].Value; $task.HebrewAdar = [int]$rule.Groups[3].Value; $task.HebrewShort = $rule.Groups[4].Value }
         $task.Category = (ConvertFrom-IcsText (([string]$v['CATEGORIES'] -split '(?<!\\),')[0])).Trim()
         $script:Tasks = @($script:Tasks) + $task
         $added++
@@ -3445,6 +3917,26 @@ function Format-IcsLine([string]$line) {
     return $out.ToString()
 }
 
+# Ten years of a yearly task, two of a monthly one. X-DAILYTASKS-HEBREW lets this app
+# read them back as the one repeating task they came from.
+function Get-HebrewIcs($t, [TimeSpan]$ts, [string]$stamp) {
+    foreach ($day in @(Get-HebrewDays $t (Get-Date).Date $(if ($t.Repeat -eq 'HebrewYearly') { 10 } else { 24 }))) {
+        $key = $day.ToString('yyyy-MM-dd')
+        if (@($t.Skipped) -contains $key) { continue }
+        'BEGIN:VEVENT'
+        "UID:dailytasks-$($t.Id)-$($key -replace '-', '')"
+        "DTSTAMP:$stamp"
+        'DTSTART:' + $day.Add($ts).ToString("yyyyMMdd'T'HHmmss")
+        'DURATION:PT15M'
+        'SUMMARY:' + (ConvertTo-IcsText $t.Title)
+        if ($t.Description) { 'DESCRIPTION:' + (ConvertTo-IcsText $t.Description) }
+        if ($t.Category) { 'CATEGORIES:' + (ConvertTo-IcsText $t.Category) }
+        "X-DAILYTASKS-HEBREW:$($t.Repeat)/$($t.Date)/$($t.HebrewAdar)/$($t.HebrewShort)"
+        if ($t.Notify) { 'BEGIN:VALARM'; 'ACTION:DISPLAY'; 'DESCRIPTION:' + (ConvertTo-IcsText $t.Title); "TRIGGER:-PT$([int]$t.RemindBefore)M"; 'END:VALARM' }
+        'END:VEVENT'
+    }
+}
+
 function Export-IcsText {
     $codes = 'SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'
     $stamp = [datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
@@ -3457,6 +3949,9 @@ function Export-IcsText {
             if ($t.Repeat -eq 'Once' -and (Test-TaskDone $t)) { continue }
             $day = Get-TaskDate $t
             if ($null -eq $day) { continue }
+        } elseif ($t.Repeat -like 'Hebrew*') {
+            $lines += Get-HebrewIcs $t $ts $stamp
+            continue
         } elseif ($t.Repeat -eq 'Weekly') {
             if (@($t.Days).Count -eq 0) { continue }
             while (@($t.Days) -notcontains [int]$day.DayOfWeek) { $day = $day.AddDays(1) }
@@ -3712,6 +4207,8 @@ function Initialize-Integrations {
         }
     })
     $p.FindName('WeekBtn').Add_Click({ $script:SettingsPopup.IsOpen = $false; Show-WeekDialog })
+    $p.FindName('DeleteAllBtn').Add_Click({ $script:SettingsPopup.IsOpen = $false; Show-DeleteAllDialog })
+    $p.FindName('ResetBtn').Add_Click({ $script:SettingsPopup.IsOpen = $false; Show-ResetDialog })
     $p.FindName('RestoreBtn').Add_Click({ $script:SettingsPopup.IsOpen = $false; Show-BackupMenu })
     $p.FindName('IcsExportBtn').Add_Click({
         $script:SettingsPopup.IsOpen = $false
@@ -4148,7 +4645,7 @@ $script:MainXaml = @'
         <TextBlock x:Name="FilterSummary" Visibility="Collapsed"/>
         <Grid x:Name="SearchWrap" Margin="0,8,0,0" Visibility="Collapsed">
           <TextBox x:Name="SearchBox" Margin="34,0,0,0" FontSize="13" Padding="10,7" BorderBrush="@BORDER@" VerticalContentAlignment="Center" FlowDirection="RightToLeft"/>
-          <Button x:Name="SearchClearBtn" Width="26" Height="26" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="4,0,0,0" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="12" Padding="0" Style="{StaticResource IconBtnStyle}" ToolTip="ניקוי חיפוש" Visibility="Collapsed"/>
+          <Button x:Name="SearchClearBtn" Width="26" Height="26" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="4,0,0,0" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="12" Padding="0" Style="{StaticResource IconBtnStyle}" ToolTip="סגירת החיפוש (Esc)"/>
         </Grid>
       </StackPanel>
 
@@ -4275,6 +4772,7 @@ $script:MainXaml = @'
                 <CheckBox x:Name="AutoStartCheck" Content="הפעלה עם ווינדוס" FontSize="12" Foreground="@TEXT2@" Margin="0,4,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
                 <CheckBox x:Name="StartMinCheck" Content="התחל ממוזער למגש" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
                 <CheckBox x:Name="FullscreenToastsCheck" Content="הצג הודעות גם במסך מלא" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
+                <CheckBox x:Name="HebrewCheck" Content="הצגת התאריך העברי" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
                 <CheckBox x:Name="HotkeyCheck" Content="הוספה מהירה מכל מקום (Ctrl+Alt+רווח)" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
                 <CheckBox x:Name="MorningCheck" Content="סיכום בוקר ב-08:00" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
                 <TextBlock Text="צליל ההתראה" FontSize="11.5" Margin="0,12,0,4" HorizontalAlignment="Right" FontWeight="SemiBold" Foreground="@MUT@"/>
@@ -4320,6 +4818,11 @@ $script:MainXaml = @'
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
                   <Button x:Name="TodoistBtn" Content="חיבור ל-Todoist" Padding="10,5" Style="{StaticResource FilterStyle}"/>
                   <Button x:Name="TodoistOffBtn" Content="ניתוק" Padding="10,5" Margin="4,0,0,0" Style="{StaticResource FilterStyle}" Visibility="Collapsed"/>
+                </StackPanel>
+                <TextBlock Text="מחיקה" FontSize="11.5" Margin="0,12,0,4" HorizontalAlignment="Right" FontWeight="SemiBold" Foreground="@MUT@"/>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                  <Button x:Name="ResetBtn" Content="איפוס התוכנה" Padding="10,5" Margin="0,0,4,0" Foreground="@LATE@" Style="{StaticResource FilterStyle}" ToolTip="מחיקת כל הנתונים וההגדרות"/>
+                  <Button x:Name="DeleteAllBtn" Content="כל המשימות" Padding="10,5" Foreground="@LATE@" Style="{StaticResource FilterStyle}" ToolTip="מחיקת כל המשימות, בלי ההגדרות"/>
                 </StackPanel>
                 <Border Height="1" Background="@BORDER@" Margin="0,14,0,10"/>
                 <TextBlock HorizontalAlignment="Right" FlowDirection="RightToLeft" FontSize="11" Foreground="@MUT@">
@@ -4494,6 +4997,14 @@ $script:TourSteps = @(
         Target = { $script:MonthBtn }
     }
     @{
+        Title = 'תאריך עברי'
+        Text = 'התאריך העברי מופיע למעלה, בלוח ובחלון המשימה. אפשר גם לכתוב אותו, חד-פעמי או בכל שנה, והתוכנה תחשב לבד את היום. נסו:'
+        Target = { $script:QuickArea }
+        Examples = @('סיום מסכת כ״ה בכסלו 20:00', 'יום הולדת לסבא כל שנה י״ב בניסן')
+        Done = { Test-TourAdded }
+        DoneText = 'נוספה. בחלון המשימה אפשר לבחור גם חזרה חודשית לפי התאריך העברי.'
+    }
+    @{
         Title = 'הכפתורים למעלה'
         Text = "מימין לשמאל: חיפוש (Ctrl+F), לוח חודשי, נעיצה שמשאירה את החלון מעל כל התוכנות, מזעור וסגירה.`nגם אחרי הסגירה התוכנה ממשיכה לפעול ולהזכיר. פותחים אותה מחדש מהסמל שליד השעון."
         Target = { $script:HeaderBtns }
@@ -4510,7 +5021,7 @@ $script:TourSteps = @(
     }
     @{
         Title = 'הגדרות'
-        Text = "כאן בוחרים צליל ועוצמה, ערכת צבעים, גודל תצוגה, סיכום בוקר והפעלה עם ווינדוס.`nכאן גם נמצאים הסיכום השבועי, שחזור מגיבוי, ייבוא וייצוא ליומן והחיבור ל-Todoist."
+        Text = "כאן בוחרים צליל ועוצמה, ערכת צבעים, גודל תצוגה, סיכום בוקר והפעלה עם ווינדוס.`nכאן גם נמצאים הסיכום השבועי, שחזור מגיבוי, ייבוא וייצוא ליומן, החיבור ל-Todoist ומחיקת כל המשימות."
         Target = { $script:SettingsBtn }
     }
     @{
@@ -4779,8 +5290,6 @@ function Init-App {
     $script:App = [System.Windows.Application]::New()
     Apply-Theme
     New-SharedStyles
-    Ensure-SoundFile
-    Ensure-SuccessSound
     Ensure-AllSounds
     $script:App.ShutdownMode = 'OnExplicitShutdown'
     $script:App.Add_Exit({ Save-Tasks })
@@ -4917,7 +5426,6 @@ function Init-App {
         if ($_.Key -eq 'Enter') { $_.Handled = $true; Add-QuickTask }
     })
     $script:SearchBox.Add_TextChanged({
-        $script:SearchClearBtn.Visibility = if ($script:SearchBox.Text.Length -gt 0) { 'Visible' } else { 'Collapsed' }
         Refresh-List
     })
     $script:SearchBox.Add_KeyDown({
@@ -4929,8 +5437,9 @@ function Init-App {
         }
     })
     $script:SearchClearBtn.Add_Click({
+        $script:SearchWrap.Visibility = 'Collapsed'
         $script:SearchBox.Text = ''
-        $script:SearchBox.Focus()
+        Refresh-List
     })
     $script:SearchToggleBtn.Add_Click({
         if ($script:SearchWrap.Visibility -eq 'Collapsed') {
@@ -5030,6 +5539,9 @@ function Init-App {
         }
         Save-Settings
     })
+    $script:HebrewCheck = $script:SettingsPopup.FindName('HebrewCheck')
+    $script:HebrewCheck.IsChecked = $script:HebrewOn
+    $script:HebrewCheck.Add_Click({ $script:HebrewOn = $script:HebrewCheck.IsChecked -eq $true; Save-Settings; Refresh-List })
     $script:MorningCheck = $script:SettingsPopup.FindName('MorningCheck')
     $script:MorningCheck.IsChecked = $script:MorningOn
     $script:MorningCheck.Add_Click({ $script:MorningOn = $script:MorningCheck.IsChecked -eq $true; Save-Settings })
@@ -5166,7 +5678,7 @@ function Init-App {
         $showTimer = New-Object System.Windows.Threading.DispatcherTimer
         $showTimer.Interval = [TimeSpan]::FromMilliseconds(400)
         $showTimer.Add_Tick({
-            if ($script:ShowEvent.WaitOne(0)) {
+            if ($null -ne $script:ShowEvent -and $script:ShowEvent.WaitOne(0)) {
                 Show-MainWindow
                 # Acknowledge the request so the launcher can tell a live instance
                 # from a stale/hung one (and offer a restart instead of silence).

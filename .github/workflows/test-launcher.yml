@@ -74,7 +74,7 @@ jobs:
         run: |
           $staging = Join-Path $env:RUNNER_TEMP 'payload'
           New-Item -ItemType Directory -Force -Path $staging | Out-Null
-          Copy-Item DailyTasks.cmd, DailyTasks.ps1, DailyTasks.exe, DailyTasks.ico, diagnose.cmd, install.cmd, uninstall.cmd, uninstall.ps1, README.txt, setup.ps1, sound.wav, success.wav, Launcher.cs, app.manifest, DailyTasks-Setup/SFX.cs, DailyTasks-Setup/build_setup.ps1 -Destination $staging
+          Copy-Item DailyTasks.cmd, DailyTasks.ps1, DailyTasks.exe, DailyTasks.ico, diagnose.cmd, install.cmd, uninstall.cmd, uninstall.ps1, README.txt, setup.ps1, Launcher.cs, app.manifest, DailyTasks-Setup/SFX.cs, DailyTasks-Setup/build_setup.ps1 -Destination $staging
           Set-Location $staging
           & .\build_setup.ps1
 

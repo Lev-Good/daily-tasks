@@ -30,9 +30,7 @@ jobs:
             'uninstall.cmd',
             'uninstall.ps1',
             'README.txt',
-            'setup.ps1',
-            'sound.wav',
-            'success.wav'
+            'setup.ps1'
           )
           foreach ($f in $files) {
             Copy-Item -LiteralPath $f -Destination $staging -Force
@@ -68,9 +66,7 @@ jobs:
             'uninstall.cmd',
             'uninstall.ps1',
             'README.txt',
-            'setup.ps1',
-            'sound.wav',
-            'success.wav'
+            'setup.ps1'
           )
           foreach ($f in $files) {
             Copy-Item -LiteralPath (Join-Path $staging $f) -Destination $portable -Force
