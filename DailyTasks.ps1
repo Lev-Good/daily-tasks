@@ -1354,6 +1354,17 @@ function Invoke-KeyScroll($e) {
     $e.Handled = $true
 }
 
+# The first card in view and its distance from the top of the list.
+function Get-TopCard([string]$id = '') {
+    foreach ($v in $script:TaskList.ItemsSource) {
+        if ($id -and $v.Id -ne $id) { continue }
+        $c = $script:TaskList.ItemContainerGenerator.ContainerFromItem($v)
+        if ($null -eq $c -or -not $c.IsVisible) { continue }
+        $y = $c.TranslatePoint((New-Object System.Windows.Point(0, 0)), $script:TaskList).Y
+        if ($id -or $y + $c.ActualHeight -gt 0) { return @{ Id = $v.Id; Y = $y } }
+    }
+}
+
 function Refresh-List {
     if ($null -eq $script:TaskList) { return }
     try {
@@ -1379,6 +1390,7 @@ function Refresh-List {
         $shown = "$($script:Filter)|$($script:CatFilter)|$q"
         if ($null -ne $sv -and $shown -eq $script:ShownList) { $offset = $sv.VerticalOffset }
         $script:ShownList = $shown
+        $top = if ($offset -gt 0 -and [System.Windows.Controls.VirtualizingPanel]::GetIsVirtualizing($script:TaskList)) { Get-TopCard } else { $null }
         $anyCategory = @($script:Tasks | Where-Object { $_.Category }).Count -gt 0
         if (-not $anyCategory) { $script:CatFilter = '' }
         $script:CatBtn.Visibility = if ($anyCategory) { 'Visible' } else { 'Collapsed' }
@@ -1419,12 +1431,19 @@ function Refresh-List {
             $last = $name
         }
         # Virtualizing only estimates the height of cards out of view, so the place moved a
-        # little with every refresh. Up to 80 cards are all measured instead.
+        # little with every refresh. Up to 80 cards are all measured instead; in a longer list
+        # the card that was at the top is put back in its place below.
         [System.Windows.Controls.VirtualizingPanel]::SetIsVirtualizing($script:TaskList, $views.Count -gt 80)
         $script:TaskList.ItemsSource = [object[]]$views
         if ($null -ne $sv -and $script:TaskList.Items.Count -gt 0) {
             if ($offset -gt 0) { $script:TaskList.UpdateLayout() }
             $sv.ScrollToVerticalOffset($offset)
+            if ($null -ne $top) {
+                $script:TaskList.UpdateLayout()
+                $at = Get-TopCard $top.Id
+                # A larger distance means that the card itself moved, for example when it was done.
+                if ($null -ne $at -and [math]::Abs($at.Y - $top.Y) -lt 60) { $sv.ScrollToVerticalOffset($sv.VerticalOffset + $at.Y - $top.Y) }
+            }
         }
         $script:EmptyMsg.Visibility = if ($views.Count -eq 0) { 'Visible' } else { 'Collapsed' }
         $script:FilterSummary.Text = "$($views.Count) משימות מוצגות"
