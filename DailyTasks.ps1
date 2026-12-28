@@ -5034,7 +5034,7 @@ $script:MainXaml = @'
                     <Border Background="@BG@" CornerRadius="12" Padding="4" Margin="0,0,0,0">
                       <StackPanel>
                         <TextBlock Text="ערכת צבעים" FontSize="13" Foreground="@TEXT@" Margin="11,8,11,6"/>
-                        <Border Background="@PILL@" CornerRadius="10" Padding="3" Margin="7,0,7,8">
+                        <Border Background="@CARD@" CornerRadius="10" Padding="3" Margin="7,0,7,8">
                           <UniformGrid Rows="1">
                             <Button x:Name="ThemeAutoBtn" Content="אוטומטי" FontSize="12.5" Padding="2,6" Style="{StaticResource FilterStyle}" ToolTip="לפי הערכה של Windows"/>
                             <Button x:Name="ThemeLightBtn" Content="בהיר" FontSize="12.5" Padding="2,6" Style="{StaticResource FilterStyle}"/>
@@ -5042,7 +5042,7 @@ $script:MainXaml = @'
                           </UniformGrid>
                         </Border>
                         <TextBlock Text="גודל תצוגה" FontSize="13" Foreground="@TEXT@" Margin="11,8,11,6"/>
-                        <Border Background="@PILL@" CornerRadius="10" Padding="3" Margin="7,0,7,8">
+                        <Border Background="@CARD@" CornerRadius="10" Padding="3" Margin="7,0,7,8">
                           <UniformGrid Rows="1">
                             <Button x:Name="Scale100Btn" Content="רגיל" FontSize="12.5" Padding="2,6" Style="{StaticResource FilterStyle}"/>
                             <Button x:Name="Scale115Btn" Content="גדול" FontSize="12.5" Padding="2,6" Style="{StaticResource FilterStyle}"/>
