@@ -26,6 +26,31 @@ public static class DailyTasksFullscreen {
 "@ -ErrorAction Stop
 } catch {}
 
+# System-wide shortcut: a hidden window that receives WM_HOTKEY.
+try {
+    Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+public class DailyTasksHotkey : NativeWindow {
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint key);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+    public event EventHandler Pressed;
+    bool on;
+    public bool Register(uint mods, uint key) {
+        if (Handle == IntPtr.Zero) CreateHandle(new CreateParams());
+        if (!on) on = RegisterHotKey(Handle, 1, mods, key);
+        return on;
+    }
+    public void Unregister() { if (on) { UnregisterHotKey(Handle, 1); on = false; } }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x0312 && Pressed != null) Pressed(this, EventArgs.Empty);
+        base.WndProc(ref m);
+    }
+}
+"@ -ErrorAction Stop
+} catch {}
+
 # Single instance: the first process owns the mutex; a second launch asks the
 # running instance to show its window and exits. Every step is guarded - if the
 # mutex cannot be created at all (locked-down machine) the app still starts
@@ -58,6 +83,16 @@ $script:NotifyPlayer = $null
 $script:NotifyPlaying = $false
 $script:StartMinimized = $false
 $script:Pinned = $false
+$script:HotkeyOn = $true
+$script:Hotkey = $null
+$script:QuickWin = $null
+$script:MorningOn = $false
+$script:MorningDay = ''
+$script:UiScale = 100
+$script:CatFilter = ''
+$script:LastShown = @{}
+$script:TourStep = -1
+$script:TourPending = $false
 $script:ShowToastsFullscreen = $false
 $script:Filter = 'today'
 $script:ThemeMode = 'auto'
@@ -72,9 +107,11 @@ $script:TodoistJob = $null
 $script:TodoistLastSync = [datetime]::MinValue
 $script:SurfaceCard = '#FFFFFF'
 $script:ThemeTokens = @{}
-$script:ResolvedMainXaml = $null
 $script:MissedShown = $false
 $script:Tasks = @()
+$script:TasksBackup = ''
+$script:BackupDay = ''
+$script:Undo = $null
 $script:Snoozed = @{}
 $script:OpenToasts = @()
 $script:DeferredToasts = @()
@@ -94,11 +131,12 @@ $script:InstallExitTimer = $null
 $script:UiErrorShown = $false
 $script:Tray = $null
 $script:App = $null
-$script:AppVersion = '1.5.3'
+$script:AppVersion = '1.7.0'
 $script:UpdateUrl = 'https://api.github.com/repos/Lev-Good/daily-tasks/releases/latest'
 $script:UpdateJob = $null
 $script:UpdateTimer = $null
 $script:UpdateChecking = $false
+$script:UpdateManual = $false
 $script:UpdatePhase = 'idle'
 $script:UpdateMsg = $null
 $script:UpdateDlBtn = $null
@@ -106,6 +144,7 @@ $script:UpdateLaterBtn = $null
 $script:DownloadJob = $null
 $script:DownloadTimer = $null
 $script:DownloadTarget = ''
+$script:DownloadDigest = ''
 $script:SoundPlayers = New-Object System.Collections.ArrayList
 
 function Get-TodayStr {
@@ -128,24 +167,24 @@ function Get-Brush([string]$hex) {
     return New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb($r, $g, $b))
 }
 
+# Colors are looked up at run time, so a theme change applies to open windows at once.
 function Resolve-ThemeXaml([string]$s) {
     foreach ($k in $script:ThemeTokens.Keys) {
-        $s = $s.Replace('@' + $k + '@', $script:ThemeTokens[$k])
+        $s = $s.Replace('@' + $k + '@', '{DynamicResource T_' + $k + '}')
     }
     return $s
 }
 
+function Test-DarkTheme {
+    if ($script:ThemeMode -eq 'dark') { return $true }
+    if ($script:ThemeMode -eq 'light') { return $false }
+    try {
+        return ((Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop) -eq 0)
+    } catch { return $false }
+}
+
 function Apply-Theme {
-    $mode = $script:ThemeMode
-    if ($mode -ne 'light' -and $mode -ne 'dark') { $mode = 'auto' }
-    if ($mode -eq 'auto') {
-        try {
-            $light = Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop
-            $script:IsDark = ($light -eq 0)
-        } catch { $script:IsDark = $false }
-    } else {
-        $script:IsDark = ($mode -eq 'dark')
-    }
+    $script:IsDark = Test-DarkTheme
     if ($script:IsDark) {
         $script:ThemeTokens = @{
             'BG' = '#15171E'; 'CARD' = '#1F222B'; 'CARDDONE' = '#1A1D26'; 'BORDER' = '#2E3341'
@@ -166,7 +205,12 @@ function Apply-Theme {
         }
     }
     $script:SurfaceCard = $script:ThemeTokens['CARD']
-    $script:ResolvedMainXaml = Resolve-ThemeXaml $script:MainXaml
+    $conv = New-Object System.Windows.Media.BrushConverter
+    foreach ($k in $script:ThemeTokens.Keys) {
+        $brush = $conv.ConvertFromInvariantString($script:ThemeTokens[$k])
+        $brush.Freeze()
+        $script:App.Resources["T_$k"] = $brush
+    }
 }
 
 # Minimal error log for diagnostics (capped size)
@@ -210,36 +254,132 @@ function Show-FatalError([string]$detail, [string]$lead = 'משימות יומי
 # Safe time parsing: returns a TimeSpan or $null when the string is invalid (legacy/corrupt data)
 function Get-TimeSpanSafe([string]$s) {
     $ts = [TimeSpan]::Zero
-    if ([TimeSpan]::TryParse([string]$s, [ref]$ts)) { return $ts }
+    # .NET reads "24:00" as 24 days, so anything outside a single day is rejected.
+    if ([TimeSpan]::TryParse([string]$s, [ref]$ts) -and $ts -ge [TimeSpan]::Zero -and $ts.TotalDays -lt 1) { return $ts }
     return $null
 }
 
-function Load-Tasks {
-    if (Test-Path -LiteralPath $script:DataFile) {
-        try {
-            $raw = [System.IO.File]::ReadAllText($script:DataFile, [System.Text.Encoding]::UTF8)
-            # Note: ConvertFrom-Json on '[]' returns $null in Windows PowerShell 5.1,
-            # so guard explicitly instead of wrapping the result in @().
-            $parsed = $raw | ConvertFrom-Json
-            if ($null -eq $parsed) {
-                $script:Tasks = @()
-            } else {
-                $script:Tasks = @($parsed)
-                foreach ($t in $script:Tasks) {
-                    $comp = @{}
-                    if ($null -ne $t.Completed) {
-                        foreach ($p in $t.Completed.PSObject.Properties) { $comp[$p.Name] = [bool]$p.Value }
-                    }
-                    $t.Completed = $comp
-                    if (-not $t.PSObject.Properties['RemindBefore']) { $t.RemindBefore = 0 }
-                    if (-not $t.PSObject.Properties['Notify']) { $t.Notify = $true }
-                    if (-not $t.PSObject.Properties['Sound']) { $t.Sound = $true }
-                }
+# Writes to a temp file and swaps it in, so a crash or a forced close never leaves
+# a truncated file behind.
+function Write-FileAtomic([string]$path, [string]$text) {
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    $tmp = $path + '.tmp'
+    try {
+        [System.IO.File]::WriteAllText($tmp, $text, $enc)
+        if (Test-Path -LiteralPath $path) {
+            try {
+                # $null would be coerced to "" for a [string] parameter and File.Replace
+                # then fails with "The path is not of a legal form". NullString is a real null.
+                [System.IO.File]::Replace($tmp, $path, [System.Management.Automation.Language.NullString]::Value)
+            } catch {
+                # No Replace support / locked target: still land the data, then drop the temp.
+                [System.IO.File]::Copy($tmp, $path, $true)
+                [System.IO.File]::Delete($tmp)
             }
-        } catch {
-            Write-Log ('Load-Tasks: ' + $_.Exception.Message)
-            $script:Tasks = @()
+        } else {
+            [System.IO.File]::Move($tmp, $path)
         }
+    } catch {
+        Write-Log ('Write-FileAtomic: ' + $_.Exception.Message)
+        [System.IO.File]::WriteAllText($path, $text, $enc)
+    }
+}
+
+# Assigning to a property that does not exist throws, so missing ones are added.
+function Add-MissingFields($t) {
+    $defaults = @{
+        Id = [guid]::NewGuid().ToString(); Title = ''; Description = ''; Time = ''; Repeat = 'Once'; Days = @()
+        Date = ''; Every = 0; Completed = $null; Notify = $true; Sound = $true; RemindBefore = 0
+        Steps = @(); Skipped = @(); Category = ''; Important = $false; Created = ''; SnoozeDays = @()
+    }
+    foreach ($name in $defaults.Keys) {
+        if (-not $t.PSObject.Properties[$name]) { $t | Add-Member -NotePropertyName $name -NotePropertyValue $defaults[$name] }
+    }
+}
+
+# Returns the tasks of a file, or throws when it cannot be read.
+function Read-TaskFile([string]$path) {
+    $raw = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+    if ([string]::IsNullOrWhiteSpace($raw)) { return }
+    # Note: ConvertFrom-Json on '[]' returns $null in Windows PowerShell 5.1.
+    $parsed = $raw | ConvertFrom-Json
+    foreach ($t in @($parsed)) {
+        if ($null -eq $t) { continue }
+        if ($t -isnot [System.Management.Automation.PSCustomObject]) { throw "unexpected content in $path" }
+        Add-MissingFields $t
+        $comp = @{}
+        if ($null -ne $t.Completed) {
+            foreach ($p in $t.Completed.PSObject.Properties) { $comp[$p.Name] = [bool]$p.Value }
+        }
+        $t.Completed = $comp
+        $t
+    }
+}
+
+function Load-Tasks {
+    if (-not (Test-Path -LiteralPath $script:DataFile)) { return }
+    try {
+        $script:Tasks = @(Read-TaskFile $script:DataFile)
+    } catch {
+        Write-Log ('Load-Tasks: ' + $_.Exception.Message)
+        $script:Tasks = @()
+        # The next save overwrites tasks.json, so keep the unreadable file.
+        try {
+            $backup = $script:DataFile + '.' + (Get-Date).ToString('yyyyMMdd-HHmmss') + '.bak'
+            [System.IO.File]::Copy($script:DataFile, $backup, $true)
+            $script:TasksBackup = $backup
+        } catch { Write-Log ('Load-Tasks backup: ' + $_.Exception.Message) }
+    }
+}
+
+# One copy of tasks.json per day; the last seven are kept.
+function Backup-Tasks {
+    $day = (Get-Date).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    if ($script:BackupDay -eq $day -or @($script:Tasks).Count -eq 0) { return }
+    try {
+        $dir = Join-Path $PSScriptRoot 'backups'
+        [void][System.IO.Directory]::CreateDirectory($dir)
+        $file = Join-Path $dir "tasks-$day.json"
+        if (-not (Test-Path -LiteralPath $file)) { [System.IO.File]::Copy($script:DataFile, $file) }
+        $script:BackupDay = $day
+        foreach ($old in @(Get-Backups | Select-Object -Skip 7)) { [System.IO.File]::Delete($old.FullName) }
+    } catch { Write-Log ('Backup-Tasks: ' + $_.Exception.Message) }
+}
+
+# Newest first.
+function Get-Backups {
+    Get-ChildItem -Path (Join-Path $PSScriptRoot 'backups') -Filter 'tasks-*.json' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^tasks-\d{4}-\d{2}-\d{2}\.json$' } | Sort-Object Name -Descending
+}
+
+function Restore-Backup([string]$path) {
+    try {
+        $list = @(Read-TaskFile $path)
+        # The list being replaced is kept too, in case the wrong day was chosen.
+        if (Test-Path -LiteralPath $script:DataFile) { [System.IO.File]::Copy($script:DataFile, $script:DataFile + '.before-restore.bak', $true) }
+        $script:Tasks = $list
+        Hide-UndoBar
+        Save-Tasks
+        [void](Initialize-Notified)
+        Refresh-List
+        return $true
+    } catch {
+        Write-Log ('Restore-Backup: ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+function Show-BackupMenu {
+    $entries = @()
+    foreach ($f in @(Get-Backups)) {
+        try { $n = @(Read-TaskFile $f.FullName).Count } catch { continue }
+        $entries += , @(($f.Name.Substring(14, 2) + '/' + $f.Name.Substring(11, 2) + '/' + $f.Name.Substring(6, 4) + " · $n משימות"), $f.FullName)
+    }
+    if ($entries.Count -eq 0) { [void](Show-MessageDialog 'עדיין אין גיבויים. גיבוי נוצר פעם ביום.' 'שחזור מגיבוי'); return }
+    Show-Menu $script:SettingsBtn $entries {
+        $path = [string]$this.Tag
+        if ((Show-MessageDialog "להחליף את הרשימה הנוכחית בגיבוי מתאריך $(([string]$this.Header -split ' ')[0])?" 'שחזור מגיבוי' -Confirm -OkText 'שחזור') -ne 'yes') { return }
+        if (-not (Restore-Backup $path)) { [void](Show-MessageDialog 'לא ניתן לשחזר את הגיבוי.' 'שחזור מגיבוי') }
     }
 }
 
@@ -248,28 +388,8 @@ function Save-Tasks {
         # Keep the full completion history so the streak counter is never cut short.
         $json = $script:Tasks | ConvertTo-Json -Depth 8
         if ([string]::IsNullOrWhiteSpace($json)) { $json = '[]' }
-        # Atomic write: write to a temp file then swap it in, so a crash or forced
-        # close never leaves tasks.json truncated (0 bytes).
-        $tmp = $script:DataFile + '.tmp'
-        [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
-        if (Test-Path -LiteralPath $script:DataFile) {
-            try {
-                # $null would be coerced to "" for a [string] parameter and File.Replace
-                # then fails with "The path is not of a legal form" (which silently broke
-                # the atomic write on every single save). NullString is a real null.
-                [System.IO.File]::Replace($tmp, $script:DataFile, [System.Management.Automation.Language.NullString]::Value)
-            } catch {
-                # No Replace support / locked target: still land the data, then drop the temp.
-                [System.IO.File]::Copy($tmp, $script:DataFile, $true)
-                [System.IO.File]::Delete($tmp)
-            }
-        } else {
-            [System.IO.File]::Move($tmp, $script:DataFile)
-        }
-    } catch {
-        try { [System.IO.File]::WriteAllText($script:DataFile, $json, (New-Object System.Text.UTF8Encoding($false))) } catch {}
-        Write-Log ('Save-Tasks: ' + $_.Exception.Message)
-    }
+        Write-FileAtomic $script:DataFile $json
+    } catch { Write-Log ('Save-Tasks: ' + $_.Exception.Message) }
 }
 
 function Load-Settings {
@@ -280,6 +400,10 @@ function Load-Settings {
             if ($null -ne $s -and $null -ne $s.StartMinimized) { $script:StartMinimized = [bool]$s.StartMinimized }
             if ($null -ne $s -and $null -ne $s.Pinned) { $script:Pinned = [bool]$s.Pinned }
             if ($null -ne $s -and $null -ne $s.ShowToastsFullscreen) { $script:ShowToastsFullscreen = [bool]$s.ShowToastsFullscreen }
+            if ($null -ne $s -and $null -ne $s.Hotkey) { $script:HotkeyOn = [bool]$s.Hotkey }
+            if ($null -ne $s -and $null -ne $s.Morning) { $script:MorningOn = [bool]$s.Morning }
+            if ($null -ne $s -and $s.MorningDay) { $script:MorningDay = [string]$s.MorningDay }
+            if ($null -ne $s -and @(100, 115, 130) -contains $s.UiScale) { $script:UiScale = [int]$s.UiScale }
             if ($null -ne $s -and $null -ne $s.Theme) { $script:ThemeMode = [string]$s.Theme }
             if ($null -ne $s -and $null -ne $s.NotifySound) { $script:NotifySound = [string]$s.NotifySound }
             if ($null -ne $s -and $null -ne $s.NotifyVolume) { $script:NotifyVolume = [int]$s.NotifyVolume }
@@ -289,6 +413,9 @@ function Load-Settings {
                 if ($null -ne $s -and $s.$n) { Set-Variable -Scope Script -Name $n -Value @($s.$n | ForEach-Object { [string]$_ }) }
             }
             if ($null -ne $s) { Import-Snoozed $s.Snoozed }
+            foreach ($n in @($s.Notified)) {
+                if ($null -ne $n -and [string]::CompareOrdinal([string]$n.Day, (Get-TodayStr)) -ge 0) { $script:NotifiedIds[[string]$n.Day] = @($n.Ids | ForEach-Object { [string]$_ }) }
+            }
         } catch { Write-Log ('Load-Settings: ' + $_.Exception.Message) }
     }
     # Normalize loaded values against the available sound profiles.
@@ -297,6 +424,13 @@ function Load-Settings {
         if ($ids -notcontains $script:NotifySound) { $script:NotifySound = 'chime' }
     } catch { $script:NotifySound = 'chime' }
     if ($script:NotifyVolume -lt 0 -or $script:NotifyVolume -gt 100) { $script:NotifyVolume = 70 }
+}
+
+# Reminders already shown for today and tomorrow, so a restart does not repeat them.
+function Export-Notified {
+    foreach ($day in @($script:NotifiedIds.Keys)) {
+        if ([string]::CompareOrdinal([string]$day, (Get-TodayStr)) -ge 0) { [pscustomobject]@{ Day = [string]$day; Ids = @($script:NotifiedIds[$day] | Where-Object { $_ }) } }
+    }
 }
 
 function Export-Snoozed {
@@ -319,15 +453,9 @@ function Import-Snoozed($list) {
 
 function Save-Settings {
     try {
-        $s = [pscustomobject]@{ Sound = [bool]$script:SoundEnabled; NotifySound = [string]$script:NotifySound; NotifyVolume = [int]$script:NotifyVolume; StartMinimized = [bool]$script:StartMinimized; ShowToastsFullscreen = [bool]$script:ShowToastsFullscreen; Theme = [string]$script:ThemeMode; SampleAdded = [bool]$script:SampleAdded; TodoistToken = [string]$script:TodoistToken; TodoistPendingClose = @($script:TodoistPendingClose); TodoistPendingReopen = @($script:TodoistPendingReopen); TodoistHidden = @($script:TodoistHidden); Snoozed = @(Export-Snoozed); Pinned = [bool]$script:Pinned }
-        $json = $s | ConvertTo-Json
-        $tmp = $script:SettingsFile + '.tmp'
-        [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
-        if (Test-Path -LiteralPath $script:SettingsFile) {
-            [System.IO.File]::Replace($tmp, $script:SettingsFile, [System.Management.Automation.Language.NullString]::Value)
-        } else {
-            [System.IO.File]::Move($tmp, $script:SettingsFile)
-        }
+        $s = [pscustomobject]@{ Sound = [bool]$script:SoundEnabled; NotifySound = [string]$script:NotifySound; NotifyVolume = [int]$script:NotifyVolume; StartMinimized = [bool]$script:StartMinimized; ShowToastsFullscreen = [bool]$script:ShowToastsFullscreen; Theme = [string]$script:ThemeMode; SampleAdded = [bool]$script:SampleAdded; TodoistToken = [string]$script:TodoistToken; TodoistPendingClose = @($script:TodoistPendingClose); TodoistPendingReopen = @($script:TodoistPendingReopen); TodoistHidden = @($script:TodoistHidden); Snoozed = @(Export-Snoozed); Notified = @(Export-Notified); Hotkey = [bool]$script:HotkeyOn; Morning = [bool]$script:MorningOn; MorningDay = [string]$script:MorningDay; UiScale = [int]$script:UiScale; Pinned = [bool]$script:Pinned }
+        $json = $s | ConvertTo-Json -Depth 5
+        Write-FileAtomic $script:SettingsFile $json
     } catch { Write-Log ('Save-Settings: ' + $_.Exception.Message) }
 }
 
@@ -338,20 +466,22 @@ function Ensure-FirstRunSample {
     if ($script:SampleAdded) { return }
     if ($script:Tasks.Count -gt 0) { return }
     try {
+        $when = (Get-Date).AddMinutes(30)
         $script:Tasks += [pscustomobject]@{
             Id = [guid]::NewGuid().ToString()
             Title = 'הצטרפות לפורום העורכים התורניים'
             Description = 'https://editorforum.levtov.uk/'
-            Time = (Get-Date).AddMinutes(30).ToString('HH:mm')
+            Time = $when.ToString('HH:mm')
             Repeat = 'Once'
             Days = @()
-            Date = (Get-TodayStr)
+            Date = $when.ToString('yyyy-MM-dd')
             Notify = $false
             Sound = $true
             RemindBefore = 0
             Completed = @{}
         }
         $script:SampleAdded = $true
+        $script:TourPending = $true
         Save-Tasks
         Save-Settings
         Write-Log 'First-run sample task added'
@@ -474,6 +604,8 @@ function Get-NotifyPlayer {
         try {
             $p = New-Object System.Windows.Media.MediaPlayer
             $p.Volume = [math]::Max(0.0, [math]::Min(1.0, $script:NotifyVolume / 100.0))
+            $p.Add_MediaEnded({ $script:NotifyPlaying = $false })
+            $p.Add_MediaFailed({ $script:NotifyPlaying = $false })
             $script:NotifyPlayer = $p
         } catch { $script:NotifyPlayer = $null }
     }
@@ -521,10 +653,14 @@ function Get-Streak {
     for ($i = 0; $i -lt 365; $i++) {
         $dateStr = (Get-Date).Date.AddDays(-$i).ToString('yyyy-MM-dd')
         $allDone = $true
+        $did = $false
         foreach ($t in $dailyTasks) {
-            if (-not $t.Completed.ContainsKey($dateStr)) { $allDone = $false; break }
+            if ($t.Completed.ContainsKey($dateStr)) { $did = $true }
+            elseif (@($t.Skipped) -notcontains $dateStr) { $allDone = $false; break }
         }
-        if ($allDone) { $streak++ } else { break }
+        # A day on which everything was skipped neither adds to the streak nor breaks it.
+        if ($allDone) { if ($did) { $streak++ } }
+        elseif ($i -gt 0) { break }   # today is still in progress and does not break the streak
     }
     return $streak
 }
@@ -574,31 +710,131 @@ function Ensure-AutoStartArgs {
     } catch {}
 }
 
+function Get-TaskDate($t) {
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParseExact([string]$t.Date, 'yyyy-MM-dd', $null, 'None', [ref]$d)) { return $d }
+    return $null
+}
+
+# Whether the schedule of a task includes the given day.
+function Test-TaskOnDate($t, [datetime]$day) {
+    if ($t.Repeat -eq 'Someday') { return $false }
+    if (@($t.Skipped).Count -gt 0 -and @($t.Skipped) -contains $day.ToString('yyyy-MM-dd')) { return $false }
+    if ($t.Repeat -eq 'Weekly') { return (@($t.Days) -contains [int]$day.DayOfWeek) }
+    if (@('Once', 'Monthly', 'Yearly', 'Interval') -notcontains $t.Repeat) { return $true }
+    $start = Get-TaskDate $t
+    if ($null -eq $start) { return $false }
+    if ($t.Repeat -eq 'Once') { return $day.Date -eq $start }
+    if ($day.Date -lt $start) { return $false }
+    if ($t.Repeat -eq 'Interval') { return ([int]($day.Date - $start).TotalDays % [math]::Max(1, [int]$t.Every)) -eq 0 }
+    if ($t.Repeat -eq 'Yearly' -and $day.Month -ne $start.Month) { return $false }
+    # The 31st falls on the last day of shorter months.
+    return $day.Day -eq [math]::Min($start.Day, [datetime]::DaysInMonth($day.Year, $day.Month))
+}
+
+# A one-time task that was not done stays on today's list for up to 30 days.
+function Test-Overdue($t) {
+    if ($t.Repeat -ne 'Once') { return $false }
+    $d = Get-TaskDate $t
+    $today = (Get-Date).Date
+    if ($null -eq $d -or $d -ge $today -or $d -lt $today.AddDays(-30)) { return $false }
+    return ($t.Completed.ContainsKey((Get-TodayStr)) -or -not (Test-TaskDone $t))
+}
+
 function Test-TodayTask($t) {
-    $today = Get-TodayStr
-    if ($t.Repeat -eq 'Once') { return $t.Date -eq $today }
-    if ($t.Repeat -eq 'Weekly') { return $t.Days -contains [int](Get-Date).DayOfWeek }
-    return $true
+    return ((Test-TaskOnDate $t (Get-Date).Date) -or (Test-Overdue $t))
+}
+
+# A one-time task stays done after the day it was ticked. Ticks older than its date
+# belong to an earlier schedule (moved task, recurring Todoist task) and do not count.
+function Test-TaskDone($t) {
+    if ($t.Repeat -eq 'Someday') { return $t.Completed.Count -gt 0 }
+    if ($t.Repeat -ne 'Once' -or -not $t.Date) { return $t.Completed.ContainsKey((Get-TodayStr)) }
+    foreach ($k in $t.Completed.Keys) {
+        if ([string]::CompareOrdinal([string]$k, [string]$t.Date) -ge 0) { return $true }
+    }
+    return $false
 }
 
 # Whether a task falls inside the date range of the active filter (Today / Tomorrow / Week / All)
 function Test-InFilter($t, [datetime]$fromD, [datetime]$toD) {
-    if ($t.Repeat -eq 'Daily') { return $true }
-    if ($t.Repeat -eq 'Once') {
-        if (-not $t.Date) { return $false }
-        $d = [datetime]::MinValue
-        if (-not [datetime]::TryParseExact([string]$t.Date, 'yyyy-MM-dd', $null, 'None', [ref]$d)) { return $false }
-        return ($d.Date -ge $fromD -and $d.Date -le $toD)
-    }
-    # Weekly: matches if any day in the range is one of the task's weekdays
     if ($fromD -eq [datetime]::MinValue) { return $true }
-    $days = @($t.Days)
-    if ($days.Count -eq 0) { return $false }
-    $span = ($toD - $fromD).TotalDays
-    for ($i = 0; $i -le $span; $i++) {
-        if ($days -contains [int]$fromD.AddDays($i).DayOfWeek) { return $true }
+    for ($d = $fromD; $d -le $toD; $d = $d.AddDays(1)) {
+        if (Test-TaskOnDate $t $d) { return $true }
     }
     return $false
+}
+
+$script:DefaultCategories = @('בית', 'עבודה', 'לימודים')
+
+function Get-Categories {
+    $used = @($script:Tasks | ForEach-Object { [string]$_.Category } | Where-Object { $_ -and $script:DefaultCategories -notcontains $_ } | Sort-Object -Unique)
+    return @($script:DefaultCategories) + $used
+}
+
+# The color follows from the name, so nothing has to be stored.
+function Get-CategoryColor([string]$name) {
+    $colors = @('#D97706', '#0284C7', '#059669', '#DB2777', '#8B5CF6', '#DC2626', '#65A30D', '#0891B2')
+    $i = [array]::IndexOf($script:DefaultCategories, $name)
+    if ($i -lt 0) {
+        $sum = 0
+        foreach ($c in $name.ToCharArray()) { $sum += [int]$c }
+        $i = 3 + $sum % 5
+    }
+    return $colors[$i]
+}
+
+# A step of a repeating task is ticked for one day; of a one-time task, for good.
+function Test-StepDone($t, $step) {
+    if (@('Once', 'Someday') -contains $t.Repeat) { return [bool]$step.Done }
+    return [string]$step.Done -eq (Get-TodayStr)
+}
+
+function Switch-Step([string]$id, [int]$index) {
+    $t = Find-TaskById $id
+    if ($null -eq $t -or $index -ge @($t.Steps).Count) { return }
+    $step = @($t.Steps)[$index]
+    $step.Done = if (Test-StepDone $t $step) { '' } else { Get-TodayStr }
+    Save-Tasks
+    Refresh-List
+}
+
+# Web addresses in the title or the notes. Only http and https are ever opened.
+function Get-Links([string]$text) {
+    $seen = @()
+    foreach ($m in [regex]::Matches($text, 'https?://[^\s<>"]+')) {
+        $url = $m.Value.TrimEnd('.', ',', ';', ')', '!', '?')
+        $uri = $null
+        if ($seen -contains $url -or -not [uri]::TryCreate($url, 'Absolute', [ref]$uri)) { continue }
+        $seen += $url
+        [pscustomobject]@{ Url = $uri.AbsoluteUri; Text = $uri.Host -replace '^www\.', '' }
+        if ($seen.Count -ge 3) { break }
+    }
+}
+
+function Open-Link([string]$url) {
+    if ($url -notmatch '^https?://') { return }
+    try { Start-Process $url } catch { Write-Log ('Open-Link: ' + $_.Exception.Message) }
+}
+
+# Skips today's occurrence of a repeating task, or brings it back.
+function Skip-Today([string]$id) {
+    $t = Find-TaskById $id
+    if ($null -eq $t) { return }
+    Add-MissingFields $t
+    $t.Skipped = @($t.Skipped) + (Get-TodayStr)
+    if ($script:Snoozed.ContainsKey($id)) { $script:Snoozed.Remove($id); Save-Settings }
+    Save-Tasks
+    Refresh-List
+    Show-UndoBar "'$($t.Title)' לא תופיע היום" @{ Skip = $id; Day = (Get-TodayStr) }
+}
+
+function Resume-Day([string]$id, [string]$day) {
+    $t = Find-TaskById $id
+    if ($null -eq $t) { return }
+    $t.Skipped = @($t.Skipped | Where-Object { $_ -ne $day })
+    Save-Tasks
+    Refresh-List
 }
 
 function New-TaskView($t, $today, [bool]$isToday) {
@@ -607,18 +843,31 @@ function New-TaskView($t, $today, [bool]$isToday) {
         'Daily' { $repeatLabel = 'כל יום' }
         'Weekly' { $repeatLabel = ($t.Days | ForEach-Object { $letters[$_] }) -join ', ' }
         'Once' { $repeatLabel = 'חד-פעמי' }
+        'Monthly' { $repeatLabel = "כל חודש ב-$((Get-TaskDate $t).Day)" }
+        'Yearly' { $repeatLabel = "כל שנה ב-$((Get-TaskDate $t).ToString('d.M'))" }
+        'Interval' { $repeatLabel = "כל $($t.Every) ימים" }
+        'Someday' { $repeatLabel = '' }
         default { $repeatLabel = $t.Repeat }
     }
-    $isDone = $t.Completed.ContainsKey($today)
+    $overdue = Test-Overdue $t
+    if ($overdue) { $repeatLabel = 'מתאריך ' + (Get-TaskDate $t).ToString('d.M') }
+    # Long notes are shortened on the card; the dialog shows them in full.
+    $links = @(Get-Links ($t.Title + ' ' + $t.Description))
+    $note = ([string]$t.Description -replace 'https?://[^\s<>"]+', '' -replace '\s+', ' ').Trim()
+    $steps = @()
+    foreach ($st in @($t.Steps | Where-Object { $_ })) { $steps += [pscustomobject]@{ Id = $t.Id; StepIndex = $steps.Count; Text = $st.Text; IsDone = (Test-StepDone $t $st) } }
+    $stepCount = if ($steps.Count) { "$(@($steps | Where-Object { $_.IsDone }).Count) מתוך $($steps.Count)" } else { '' }
+    if ($note.Length -gt 120) { $note = $note.Substring(0, 120) + '…' }
+    $isDone = Test-TaskDone $t
     $isLate = $false
     if ($isDone) {
-        $timeBrush = $script:ThemeTokens['MUT']; $timeLeft = 'הושלם היום'; $timeLeftBrush = '#10B981'
+        $timeBrush = $script:ThemeTokens['MUT']; $timeLeft = if ($t.Completed.ContainsKey($today)) { 'הושלם היום' } else { 'הושלם' }; $timeLeftBrush = '#10B981'
     } elseif ($isToday) {
         $ts = Get-TimeSpanSafe $t.Time
         if ($null -eq $ts) {
             $timeLeft = ''; $timeBrush = $script:ThemeTokens['MUT']; $timeLeftBrush = $script:ThemeTokens['MUT']
         } else {
-            $tgt = (Get-Date).Date.Add($ts)
+            $tgt = if ($overdue) { (Get-TaskDate $t).Add($ts) } else { (Get-Date).Date.Add($ts) }
             $diff = $tgt - (Get-Date)
             if ($diff.TotalSeconds -gt 0 -and $diff.TotalHours -ge 1) {
                 $timeLeft = 'בעוד ' + [math]::Ceiling($diff.TotalHours) + ' שעות'
@@ -642,7 +891,15 @@ function New-TaskView($t, $today, [bool]$isToday) {
         Title = $t.Title
         Description = $t.Description
         Time = $t.Time
-        TimeDisplay = $t.Time
+        TimeDisplay = if ($t.Repeat -eq 'Someday') { '' } else { $t.Time }
+        Practice = [bool]$t.Practice
+        Important = [bool]$t.Important
+        ImportantText = if ($t.Important) { 'חשוב' + [string][char]0xA0 + [char]0xA0 } else { '' }
+        CatText = [string]$t.Category
+        CatBrush = if ($t.Category) { Get-CategoryColor $t.Category } else { $script:ThemeTokens['MUT'] }
+        TagVisibility = if ($t.Important -or $t.Category) { 'Visible' } else { 'Collapsed' }
+        Steps = [object[]]$steps
+        Links = [object[]]$links
         TimeLeftText = $timeLeft
         TimeBrush = $timeBrush
         TimeLeftBrush = $timeLeftBrush
@@ -651,7 +908,7 @@ function New-TaskView($t, $today, [bool]$isToday) {
         DescVisibility = if ($t.Description) { 'Visible' } else { 'Collapsed' }
         IsDone = $isDone
         IsLate = $isLate
-        SubText = (@($t.Description, $repeatLabel) | Where-Object { $_ }) -join ' · '
+        SubText = (@($note, $repeatLabel, $stepCount) | Where-Object { $_ }) -join ' · '
         SubBrush = if ($isLate) { $script:ThemeTokens['LATE'] } else { $script:ThemeTokens['MUT'] }
         CheckBrush = if ($isLate) { $script:ThemeTokens['LATE'] } else { $script:ThemeTokens['GHOST'] }
         HeaderText = ''
@@ -693,8 +950,9 @@ function Set-RingValue([double]$pct) {
 function Refresh-List {
     if ($null -eq $script:TaskList) { return }
     try {
+        # The app stays open for days, so the date in the header follows the clock.
+        $script:TopDate.Text = (Get-Date).ToString('dddd, d בMMMM', (New-Object System.Globalization.CultureInfo('he-IL')))
         $today = Get-TodayStr
-        $nowDow = [int](Get-Date).DayOfWeek
         $todayD = (Get-Date).Date
         $fromD = $todayD; $toD = $todayD
         switch ($script:Filter) {
@@ -706,19 +964,23 @@ function Refresh-List {
         $sv = Get-TaskScrollViewer
         $offset = 0.0
         if ($null -ne $sv) { $offset = $sv.VerticalOffset }
+        $anyCategory = @($script:Tasks | Where-Object { $_.Category }).Count -gt 0
+        if (-not $anyCategory) { $script:CatFilter = '' }
+        $script:CatBtn.Visibility = if ($anyCategory) { 'Visible' } else { 'Collapsed' }
+        $script:CatBtn.Content = 'קטגוריה: ' + $(if ($script:CatFilter) { $script:CatFilter } else { 'הכל' })
         $views = @()
         $totalToday = 0
         $doneToday = 0
         $orderIdx = 0
         foreach ($t in $script:Tasks) {
-            $isToday = $true
-            if ($t.Repeat -eq 'Once' -and $t.Date -ne $today) { $isToday = $false }
-            elseif ($t.Repeat -eq 'Weekly' -and $t.Days -notcontains $nowDow) { $isToday = $false }
+            $isToday = Test-TodayTask $t
             if ($isToday) {
                 $totalToday++
                 if ($t.Completed.ContainsKey($today)) { $doneToday++ }
             }
-            if (-not (Test-InFilter $t $fromD $toD)) { continue }
+            if ($script:Filter -eq 'someday') { if ($t.Repeat -ne 'Someday') { continue } }
+            elseif (-not (Test-InFilter $t $fromD $toD) -and -not ($script:Filter -ne 'tomorrow' -and (Test-Overdue $t))) { continue }
+            if ($script:CatFilter -and [string]$t.Category -ne $script:CatFilter) { continue }
             if ($q) {
                 $hay = ($t.Title + ' ' + $t.Description).ToLower()
                 if (-not $hay.Contains($q)) { continue }
@@ -730,7 +992,7 @@ function Refresh-List {
         }
         # Overdue first, done last; within each group the order is the user's manual order (drag to reorder).
         $rank = { if ($_.IsDone) { 2 } elseif ($script:Filter -eq 'today' -and -not $_.IsLate) { 1 } else { 0 } }
-        $views = @($views | Sort-Object -Property @{Expression = $rank; Ascending = $true}, @{Expression = { $_.OrderIndex }; Ascending = $true})
+        $views = @($views | Sort-Object -Property @{Expression = $rank; Ascending = $true}, @{Expression = { -not $_.Important }; Ascending = $true}, @{Expression = { $_.OrderIndex }; Ascending = $true})
         $last = ''
         foreach ($v in $views) {
             $name = if ($v.IsDone) { 'הושלמו' } elseif ($script:Filter -ne 'today') { '' } elseif ($v.IsLate) { 'באיחור' } else { 'בהמשך היום' }
@@ -747,7 +1009,7 @@ function Refresh-List {
         }
         $script:EmptyMsg.Visibility = if ($views.Count -eq 0) { 'Visible' } else { 'Collapsed' }
         $script:FilterSummary.Text = "$($views.Count) משימות מוצגות"
-        $pct = if ($totalToday -gt 0) { [int](100 * $doneToday / $totalToday) } else { 0 }
+        $pct = if ($totalToday -gt 0) { [int][math]::Floor(100 * $doneToday / $totalToday) } else { 0 }
         $script:HeroText.Text = if ($totalToday -gt 0) { "$doneToday מתוך $totalToday הושלמו" } else { 'אין משימות להיום' }
         $cur = [double]$script:HeroBar.Value
         if ([math]::Abs($cur - $pct) -gt 0.5) {
@@ -761,7 +1023,7 @@ function Refresh-List {
         }
         $script:HeroPct.Text = "$pct%"
         $streak = Get-Streak
-        $script:HeroStreak.Text = if ($streak -gt 0) { "רצף: $streak ימים" } else { '' }
+        $script:HeroStreak.Text = if ($streak -gt 0) { "רצף: $(if ($streak -eq 1) { 'יום אחד' } else { "$streak ימים" })" } else { '' }
         if ($totalToday -eq 0) { $script:HeroHint.Text = 'הוסיפו משימה ותתחילו לתכנן את היום' }
         elseif ($pct -eq 100) { $script:HeroHint.Text = 'כל המשימות הושלמו - יום מצוין!' }
         elseif ($pct -ge 50) { $script:HeroHint.Text = 'עבודה טובה - ממשיכים קדימה' }
@@ -778,10 +1040,12 @@ function Handle-ListClick($s, $e) {
     if ($null -eq $src) { return }
     $view = $src.DataContext
     if ($null -eq $view) { return }
+    if ($view.PSObject.Properties['Url']) { Open-Link $view.Url; return }
+    if ($view.PSObject.Properties['StepIndex']) { Switch-Step $view.Id $view.StepIndex; return }
     $t = Find-TaskById $view.Id
     if ($null -eq $t) { return }
     if ($src -is [System.Windows.Controls.CheckBox]) {
-        if ($t.Completed.ContainsKey((Get-TodayStr))) { Mark-TaskDone $t.Id $false } else { Mark-TaskDone $t.Id $true }
+        if (Test-TaskDone $t) { Mark-TaskDone $t.Id $false } else { Mark-TaskDone $t.Id $true }
         return
     }
     switch ($src.Name) {
@@ -789,11 +1053,11 @@ function Handle-ListClick($s, $e) {
     }
 }
 
-function Remove-TaskWithConfirm([string]$id) {
+# Deletes at once and offers to undo for a few seconds.
+function Remove-Task([string]$id) {
     $t = Find-TaskById $id
     if ($null -eq $t) { return }
-    $r = Show-MessageDialog "למחוק את המשימה '$($t.Title)'?" 'מחיקת משימה' -Confirm
-    if ($r -ne 'yes') { return }
+    $index = [array]::IndexOf(@($script:Tasks | ForEach-Object { $_.Id }), $t.Id)
     $script:Tasks = @($script:Tasks | Where-Object { $_.Id -ne $t.Id })
     if ([string]$t.ExternalId -like 'todoist:*') {
         # Deleting here does not delete in Todoist, so remember not to bring it back.
@@ -802,46 +1066,101 @@ function Remove-TaskWithConfirm([string]$id) {
     }
     Save-Tasks
     Refresh-List
+    Show-UndoBar "המשימה '$($t.Title)' נמחקה" @{ Task = $t; Index = $index }
 }
 
-function Show-CardMenu($button, $task) {
+# $undo: @{ Task; Index } for a deleted task, @{ Skip; Day } for a skipped day.
+function Show-UndoBar([string]$text, $undo) {
+    $script:Undo = $undo
+    $script:UndoText.Text = $text
+    $script:UndoBar.Visibility = 'Visible'
+    if ($null -eq $script:UndoTimer) {
+        $script:UndoTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:UndoTimer.Interval = [TimeSpan]::FromSeconds(8)
+        $script:UndoTimer.Add_Tick({ Hide-UndoBar })
+    }
+    $script:UndoTimer.Stop()
+    $script:UndoTimer.Start()
+}
+
+function Hide-UndoBar {
+    if ($null -ne $script:UndoTimer) { $script:UndoTimer.Stop() }
+    $script:Undo = $null
+    $script:UndoBar.Visibility = 'Collapsed'
+}
+
+function Undo-Remove {
+    $u = $script:Undo
+    Hide-UndoBar
+    if ($null -eq $u) { return }
+    if ($u.Skip) { Resume-Day $u.Skip $u.Day; return }
+    $list = [System.Collections.ArrayList]@($script:Tasks)
+    $list.Insert([math]::Min($u.Index, $list.Count), $u.Task)
+    $script:Tasks = @($list.ToArray())
+    if ([string]$u.Task.ExternalId -like 'todoist:*') {
+        $ext = ([string]$u.Task.ExternalId).Substring(8)
+        $script:TodoistHidden = @($script:TodoistHidden | Where-Object { $_ -ne $ext })
+        Save-Settings
+    }
+    Save-Tasks
+    Refresh-List
+}
+
+# Entries are pairs of label and tag; the handler reads $this.Tag.
+function Show-Menu($target, $entries, [scriptblock]$onClick) {
     $menu = New-Object System.Windows.Controls.ContextMenu
     $menu.Style = $script:Window.FindResource('CardMenu')
     $menu.FlowDirection = 'RightToLeft'
-    foreach ($entry in @(@('Edit', 'עריכה'), @('Delete', 'מחיקה'))) {
+    foreach ($entry in $entries) {
         $item = New-Object System.Windows.Controls.MenuItem
         $item.Style = $script:Window.FindResource('CardMenuItem')
-        $item.Header = $entry[1]
-        $item.Tag = @($entry[0], [string]$task.Id)
-        $item.Add_Click({
-            $action, $id = $this.Tag
-            if ($action -eq 'Edit') { $t = Find-TaskById $id; if ($null -ne $t) { Show-TaskDialog $t } }
-            else { Remove-TaskWithConfirm $id }
-        })
+        $item.Header = $entry[0]
+        $item.Tag = $entry[1]
+        $item.Add_Click($onClick)
         $menu.Items.Add($item) > $null
     }
     $script:CardMenu = $menu
-    $menu.PlacementTarget = $button
+    $menu.PlacementTarget = $target
     $menu.Placement = 'Bottom'
     $menu.IsOpen = $true
+}
+
+function Show-CardMenu($button, $task) {
+    $id = [string]$task.Id
+    $entries = @(, @('עריכה', @('Edit', $id)))
+    if (@('Once', 'Someday') -notcontains $task.Repeat) {
+        if (@($task.Skipped) -contains (Get-TodayStr)) { $entries += , @('ביטול הדילוג על היום', @('Resume', $id)) }
+        elseif ((Test-TodayTask $task) -and -not (Test-TaskDone $task)) { $entries += , @('לא היום', @('Skip', $id)) }
+    }
+    $entries += , @('מחיקה', @('Delete', $id))
+    Show-Menu $button $entries {
+        $action, $id = $this.Tag
+        if ($action -eq 'Edit') { $t = Find-TaskById $id; if ($null -ne $t) { Show-TaskDialog $t } }
+        elseif ($action -eq 'Skip') { Skip-Today $id }
+        elseif ($action -eq 'Resume') { Resume-Day $id (Get-TodayStr) }
+        else { Remove-Task $id }
+    }
 }
 
 function Mark-TaskDone([string]$id, [bool]$done = $true, [switch]$Silent, [string]$day = '') {
     $t = Find-TaskById $id
     if ($null -eq $t) { return }
-    $today = if ($day) { $day } else { Get-TodayStr }
-    if ($done) {
-        if (-not $t.Completed.ContainsKey($today)) { $t.Completed[$today] = $true }
-    } else {
-        if ($t.Completed.ContainsKey($today)) { $t.Completed.Remove($today) }
+    $today = Get-TodayStr
+    if (-not $day) {
+        $day = $today
+        # Ticked ahead of time: record it on its own date, or it would remind again that day.
+        if ($t.Repeat -eq 'Once' -and [string]::CompareOrdinal([string]$t.Date, $today) -gt 0) { $day = [string]$t.Date }
     }
+    if ($done) { $t.Completed[$day] = $true }
+    elseif (@('Once', 'Someday') -contains $t.Repeat) { $t.Completed = @{} }
+    else { $t.Completed.Remove($day) }
     Save-Tasks
     Add-TodoistChange $t $done
     if ($done -and -not $Silent) {
         $todayTasks = @($script:Tasks | Where-Object { Test-TodayTask $_ })
         if ($todayTasks.Count -gt 0) {
             $remaining = @($todayTasks | Where-Object { -not $_.Completed.ContainsKey($today) })
-            if ($remaining.Count -eq 0) {
+            if ($remaining.Count -eq 0 -and (Test-TodayTask $t)) {
                 Celebrate-Confetti 90 'כל המשימות הושלמו!' -Dim
                 Play-SuccessSound
             } else {
@@ -907,7 +1226,9 @@ function Add-DialogRow {
     $rowsPanel.Children.Add($row) > $null
 }
 
-function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initialTime = '') {
+# $preset: the result of ConvertFrom-QuickText, when the dialog continues a quick entry.
+function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initialTime = '', $preset = $null) {
+    $source = if ($null -ne $existing) { $existing } else { $preset }
     if ($null -eq $script:DlgContent) { return }
     $script:DlgContent.Children.Clear()
     $script:DlgResult = $null
@@ -968,9 +1289,15 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     $fieldsPanel = New-Object System.Windows.Controls.StackPanel
 
     $timeBox = New-Object System.Windows.Controls.TextBox
-    if ($null -ne $existing) { $timeBox.Text = $existing.Time }
+    $defaultDate = (Get-Date).Date
+    if ($null -ne $source) { $timeBox.Text = $source.Time }
     elseif ($initialTime -and (Get-TimeSpanSafe $initialTime)) { $timeBox.Text = $initialTime }
-    else { $timeBox.Text = (Get-Date).AddMinutes(30).ToString('HH:mm') }
+    else {
+        # Half an hour from now can already be tomorrow.
+        $soon = (Get-Date).AddMinutes(30)
+        $timeBox.Text = $soon.ToString('HH:mm')
+        $defaultDate = $soon.Date
+    }
     $timeBox.FontSize = 15
     $timeBox.Padding = New-Object System.Windows.Thickness(8, 6, 8, 6)
     $timeBox.Height = 38
@@ -984,13 +1311,13 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     $repeatBox.Items.Add('כל יום') > $null
     $repeatBox.Items.Add('שבועי') > $null
     $repeatBox.Items.Add('חד-פעמי') > $null
-    if ($null -ne $existing) {
-        switch ($existing.Repeat) {
-            'Daily' { $repeatBox.SelectedIndex = 0 }
-            'Weekly' { $repeatBox.SelectedIndex = 1 }
-            'Once' { $repeatBox.SelectedIndex = 2 }
-            default { $repeatBox.SelectedIndex = 0 }
-        }
+    $repeatBox.Items.Add('חודשי') > $null
+    $repeatBox.Items.Add('שנתי') > $null
+    $repeatBox.Items.Add('כל כמה ימים') > $null
+    $repeatBox.Items.Add('מתישהו (בלי תאריך)') > $null
+    $repeatKinds = @('Daily', 'Weekly', 'Once', 'Monthly', 'Yearly', 'Interval', 'Someday')
+    if ($null -ne $source) {
+        $repeatBox.SelectedIndex = [math]::Max(0, [array]::IndexOf($repeatKinds, [string]$source.Repeat))
     } else {
         $repeatBox.SelectedIndex = 2
     }
@@ -1007,8 +1334,8 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
         $cb.FontSize = 13
         $cb.Margin = New-Object System.Windows.Thickness(0, 0, 14, 0)
         $cb.Tag = $i
-        if ($null -ne $existing -and $existing.Repeat -eq 'Weekly') {
-            $cb.IsChecked = $existing.Days -contains $i
+        if ($null -ne $source -and $source.Repeat -eq 'Weekly') {
+            $cb.IsChecked = $source.Days -contains $i
         } else {
             $cb.IsChecked = ($i -eq [int](Get-Date).DayOfWeek)
         }
@@ -1021,12 +1348,9 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     $onceDate.Height = 38
     $onceDate.VerticalContentAlignment = 'Center'
     $onceDate.SelectedDateFormat = 'Short'
-    $onceDate.Visibility = if ($repeatBox.SelectedIndex -eq 2) { 'Visible' } else { 'Collapsed' }
-    if ($null -ne $existing -and $existing.Repeat -eq 'Once' -and $existing.Date) {
-        try { $onceDate.SelectedDate = [datetime]::ParseExact([string]$existing.Date, 'yyyy-MM-dd', $null) } catch {}
-    }
+    if ($null -ne $source -and $source.Date -and $repeatBox.SelectedIndex -ge 2) { $onceDate.SelectedDate = Get-TaskDate $source }
     if ($null -eq $onceDate.SelectedDate) {
-        $onceDate.SelectedDate = (Get-Date).Date
+        $onceDate.SelectedDate = $defaultDate
     }
 
     $notifyCheck = New-Object System.Windows.Controls.CheckBox
@@ -1042,15 +1366,12 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     $remindBox.Items.Add('5 דקות לפני') > $null
     $remindBox.Items.Add('10 דקות לפני') > $null
     $remindBox.Items.Add('30 דקות לפני') > $null
+    $remindBox.Items.Add('שעה לפני') > $null
+    $remindBox.Items.Add('יום לפני') > $null
+    $remindValues = @(0, 5, 10, 30, 60, 1440)
     $remindBox.SelectedIndex = 0
     if ($null -ne $existing) {
-        switch ($existing.RemindBefore) {
-            0 { $remindBox.SelectedIndex = 0 }
-            5 { $remindBox.SelectedIndex = 1 }
-            10 { $remindBox.SelectedIndex = 2 }
-            30 { $remindBox.SelectedIndex = 3 }
-            default { $remindBox.SelectedIndex = 0 }
-        }
+        $remindBox.SelectedIndex = [math]::Max(0, [array]::IndexOf($remindValues, [int]$existing.RemindBefore))
     }
 
     $first = New-FieldPair $fieldsPanel
@@ -1070,6 +1391,16 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     $fieldsPanel.Children.Add($daysLabel) > $null
     $fieldsPanel.Children.Add($daysPanel) > $null
 
+    $everyLabel = New-FieldLabel 'כל כמה ימים?'
+    $fieldsPanel.Children.Add($everyLabel) > $null
+    $everyBox = New-Object System.Windows.Controls.TextBox
+    $everyBox.Height = 38
+    $everyBox.Width = 90
+    $everyBox.HorizontalAlignment = 'Left'
+    $everyBox.MaxLength = 3
+    $everyBox.Text = if ($null -ne $source -and [int]$source.Every -ge 2) { [string]$source.Every } else { '2' }
+    $fieldsPanel.Children.Add($everyBox) > $null
+
     $notifyRow = New-Object System.Windows.Controls.DockPanel
     $notifyRow.Margin = New-Object System.Windows.Thickness(0, 16, 0, 0)
     [System.Windows.Controls.DockPanel]::SetDock($notifyCheck, 'Right')
@@ -1088,9 +1419,18 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
         $onceDate.Visibility = 'Collapsed'
         $daysLabel.Visibility = 'Collapsed'
         $dateLabel.Visibility = 'Collapsed'
-        switch ($repeatBox.SelectedIndex) {
-            1 { $daysPanel.Visibility = 'Visible'; $daysLabel.Visibility = 'Visible' }
-            2 { $onceDate.Visibility = 'Visible'; $dateLabel.Visibility = 'Visible' }
+        $everyLabel.Visibility = 'Collapsed'
+        $everyBox.Visibility = 'Collapsed'
+        $kind = $repeatBox.SelectedIndex
+        if ($kind -eq 1) { $daysPanel.Visibility = 'Visible'; $daysLabel.Visibility = 'Visible' }
+        if ($kind -eq 5) { $everyLabel.Visibility = 'Visible'; $everyBox.Visibility = 'Visible' }
+        $dated = if ($kind -eq 6) { 'Collapsed' } else { 'Visible' }
+        $first[0].Visibility = $dated
+        $second[1].Visibility = $dated
+        $notifyRow.Visibility = $dated
+        if ($kind -ge 2 -and $kind -le 5) {
+            $onceDate.Visibility = 'Visible'; $dateLabel.Visibility = 'Visible'
+            $dateLabel.Text = if ($kind -eq 2) { 'תאריך' } else { 'החל מתאריך' }
         }
     }
     Update-RepeatRows
@@ -1112,6 +1452,63 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     $addRowBtn.HorizontalAlignment = 'Left'
     $addRowBtn.Add_Click({ Add-DialogRow })
     $outer.Children.Add($addRowBtn) > $null
+
+    $noteBox = New-Object System.Windows.Controls.TextBox
+    $noteBox.TextWrapping = 'Wrap'
+    $noteBox.AcceptsReturn = $true
+    $noteBox.MaxLines = 5
+    $noteBox.VerticalScrollBarVisibility = 'Auto'
+    $noteBox.Padding = New-Object System.Windows.Thickness(10, 7, 10, 7)
+    if ($null -ne $existing) { $noteBox.Text = [string]$existing.Description }
+    $noteLabel = New-FieldLabel 'הערות'
+    if ($null -ne $existing -and [string]$existing.ExternalId -like 'todoist:*') {
+        # Every sync brings the text from Todoist, so an edit here would be lost.
+        $noteBox.IsReadOnly = $true
+        $noteLabel.Text = 'הערות (נערכות ב-Todoist)'
+    }
+    $outer.Children.Add($noteLabel) > $null
+    $outer.Children.Add($noteBox) > $null
+
+    $stepsBox = New-Object System.Windows.Controls.TextBox
+    $stepsBox.TextWrapping = 'Wrap'
+    $stepsBox.AcceptsReturn = $true
+    $stepsBox.MaxLines = 6
+    $stepsBox.VerticalScrollBarVisibility = 'Auto'
+    $stepsBox.Padding = New-Object System.Windows.Thickness(10, 7, 10, 7)
+    if ($null -ne $existing) { $stepsBox.Text = @($existing.Steps | Where-Object { $_ } | ForEach-Object { $_.Text }) -join "`r`n" }
+    $outer.Children.Add((New-FieldLabel 'תתי-משימות (אחת בכל שורה)')) > $null
+    $outer.Children.Add($stepsBox) > $null
+
+    $third = New-FieldPair $outer
+    $catNames = @(Get-Categories)
+    $catBox = New-Object System.Windows.Controls.ComboBox
+    $catBox.FontSize = 14
+    $catBox.Height = 38
+    foreach ($c in @('ללא') + $catNames + @('חדשה...')) { $catBox.Items.Add($c) > $null }
+    $catBox.SelectedIndex = 0
+    $newCatBox = New-Object System.Windows.Controls.TextBox
+    $newCatBox.Height = 38
+    $newCatBox.MaxLength = 20
+    $newCatBox.Margin = New-Object System.Windows.Thickness(0, 6, 0, 0)
+    $newCatBox.Visibility = 'Collapsed'
+    $newCatBox.ToolTip = 'שם הקטגוריה החדשה'
+    if ($null -ne $source -and $source.Category) {
+        $at = [array]::IndexOf($catNames, [string]$source.Category)
+        if ($at -ge 0) { $catBox.SelectedIndex = $at + 1 }
+        else { $catBox.SelectedIndex = $catBox.Items.Count - 1; $newCatBox.Text = $source.Category; $newCatBox.Visibility = 'Visible' }
+    }
+    $catBox.Add_SelectionChanged({ $newCatBox.Visibility = if ($catBox.SelectedIndex -eq $catBox.Items.Count - 1) { 'Visible' } else { 'Collapsed' } })
+    $third[0].Children.Add((New-FieldLabel 'קטגוריה')) > $null
+    $third[0].Children.Add($catBox) > $null
+    $third[0].Children.Add($newCatBox) > $null
+    $importantCheck = New-Object System.Windows.Controls.CheckBox
+    $importantCheck.Style = $script:Window.FindResource('SwitchStyle')
+    $importantCheck.HorizontalAlignment = 'Left'
+    $importantCheck.Margin = New-Object System.Windows.Thickness(0, 8, 0, 0)
+    $importantCheck.ToolTip = 'מופיעה ראשונה, ומזכירה שוב כל 10 דקות עד שמסמנים אותה'
+    $importantCheck.IsChecked = ($null -ne $source -and [bool]$source.Important)
+    $third[1].Children.Add((New-FieldLabel 'משימה חשובה')) > $null
+    $third[1].Children.Add($importantCheck) > $null
 
     $outer.Children.Add($fieldsPanel) > $null
 
@@ -1146,6 +1543,7 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
             Show-MessageDialog 'נא להזין שעה תקינה בפורמט HH:MM' 'שגיאה'
             return
         }
+        $timeStr = (Get-TimeSpanSafe $timeStr).ToString('hh\:mm')
         $titles = @()
         foreach ($child in $rowsPanel.Children) {
             $boxes = @()
@@ -1166,12 +1564,13 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
                 return
             }
         }
-        $repeat = 'Daily'
-        switch ($repeatBox.SelectedIndex) {
-            1 { $repeat = 'Weekly' }
-            2 { $repeat = 'Once' }
+        $repeat = $repeatKinds[$repeatBox.SelectedIndex]
+        $every = 0
+        if ($repeat -eq 'Interval' -and (-not [int]::TryParse($everyBox.Text.Trim(), [ref]$every) -or $every -lt 2)) {
+            Show-MessageDialog 'נא להזין מספר ימים, 2 או יותר' 'שגיאה'
+            return
         }
-        $remind = @(0, 5, 10, 30)[$remindBox.SelectedIndex]
+        $remind = $remindValues[$remindBox.SelectedIndex]
         for ($i = 0; $i -lt $titles.Count; $i++) {
             $t = $null
             if ($null -ne $existing -and $i -eq 0) {
@@ -1189,7 +1588,21 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
                     Sound = $true
                     RemindBefore = 0
                     Completed = @{}
+                    Created = (Get-TodayStr)
                 }
+            }
+            Add-MissingFields $t
+            $t.Important = [bool]$importantCheck.IsChecked
+            $t.Category = if ($catBox.SelectedIndex -le 0) { '' } elseif ($catBox.SelectedIndex -eq $catBox.Items.Count - 1) { $newCatBox.Text.Trim() } else { [string]$catBox.SelectedItem }
+            if ($null -eq $existing -or $i -eq 0) {
+                # A step whose text did not change keeps its tick.
+                $oldSteps = @($t.Steps | Where-Object { $_ })
+                $t.Steps = @(foreach ($line in ($stepsBox.Text -split "`r?`n")) {
+                    $line = $line.Trim()
+                    if (-not $line) { continue }
+                    $was = @($oldSteps | Where-Object { $_.Text -eq $line }) | Select-Object -First 1
+                    [pscustomobject]@{ Text = $line; Done = if ($null -ne $was) { [string]$was.Done } else { '' } }
+                })
             }
             $t.Title = $titles[$i]
             # Capture the previous schedule before overwriting, so a real change can be detected.
@@ -1197,9 +1610,12 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
             $prevRemind = [int]$t.RemindBefore
             $prevDate = [string]$t.Date
             $t.Time = $timeStr
+            $prevRepeat = [string]$t.Repeat
             $t.Repeat = $repeat
+            $t | Add-Member -NotePropertyName Every -NotePropertyValue $every -Force
+            if (-not $noteBox.IsReadOnly -and ($null -eq $existing -or $i -eq 0)) { $t.Description = $noteBox.Text.Trim() -replace "`r`n", "`n" }
             if ($repeat -eq 'Weekly') { $t.Days = @($selected) }
-            elseif ($repeat -eq 'Once') {
+            elseif ($repeat -ne 'Daily') {
                 if ($null -ne $onceDate.SelectedDate) { $t.Date = $onceDate.SelectedDate.ToString('yyyy-MM-dd') }
                 else { $t.Date = (Get-TodayStr) }
             }
@@ -1211,11 +1627,13 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
             $scheduleChanged = (
                 ($prevTime -ne [string]$t.Time) -or
                 ($prevRemind -ne [int]$remind) -or
-                ($repeat -eq 'Once' -and $prevDate -ne [string]$t.Date)
+                ($prevRepeat -ne $repeat) -or
+                ($repeat -ne 'Daily' -and $repeat -ne 'Weekly' -and $prevDate -ne [string]$t.Date)
             )
             $t.RemindBefore = $remind
             if ($scheduleChanged) { Reset-TaskNotificationState $t.Id }
             if ($null -eq $existing -or $i -gt 0) {
+                Skip-PastOccurrence $t
                 $script:Tasks += $t
             }
         }
@@ -1247,53 +1665,199 @@ function Show-TaskDialog($existing, [string]$initialTitle = '', [string]$initial
     if ($script:DlgFrame -eq $frame) { $script:DlgFrame = $null }
 }
 
-function Add-QuickTask {
-    $text = $script:QuickBox.Text.Trim()
-    if (-not $text) { return }
-    $timeMatch = [regex]::Match($text, '\b(\d{1,2}):(\d{2})\b')
-    $title = ''
-    $timeStr = ''
-    if ($timeMatch.Success) {
-        $timeStr = $timeMatch.Value
-        $title = ($text.Substring(0, $timeMatch.Index) + ' ' + $text.Substring($timeMatch.Index + $timeMatch.Length)).Trim()
-    } else {
-        $title = $text
-        $timeStr = (Get-Date).AddMinutes(30).ToString('HH:mm')
+# Understands "call mom tomorrow 10:00", "every day", "Tuesday" and the like, in Hebrew.
+# Whatever was understood is removed from the title.
+function ConvertFrom-QuickText([string]$text) {
+    $script:QuickRest = $text
+    function Take([string]$pattern) {
+        $m = [regex]::Match($script:QuickRest, $pattern)
+        if ($m.Success) { $script:QuickRest = $script:QuickRest.Remove($m.Index, $m.Length).Insert($m.Index, ' ') }
+        return $m
     }
-    $title = ($title -replace '\s+', ' ').Trim()
+    $names = @('ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת')
+    $dayPattern = '(' + ($names -join '|') + ')\b'
+    $now = Get-Date
+    $today = $now.Date
+
+    $ts = $null
+    $m = [regex]::Match($text, '\b(?:בשעה\s+|ב-?)?(\d{1,2}:\d{2})\b')
+    if ($m.Success) { $ts = Get-TimeSpanSafe $m.Groups[1].Value }
+    if ($null -ne $ts) { [void](Take '\b(?:בשעה\s+|ב-?)?\d{1,2}:\d{2}\b') }
+    else {
+        $m = [regex]::Match($text, '\bבשעה\s+(\d{1,2})\b(?!:)')
+        if ($m.Success) { $ts = Get-TimeSpanSafe ($m.Groups[1].Value + ':00') }
+        if ($null -ne $ts) { [void](Take '\bבשעה\s+\d{1,2}\b') }
+    }
+
+    $category = ''
+    if (($m = Take '(?:^|\s)#([^\s#]+)').Success) { $category = $m.Groups[1].Value.Replace('_', ' ') }
+    $important = (Take '(?:^|\s)!+(?=\s|$)').Success
+
+    $repeat = 'Once'; $days = @(); $every = 0; $date = $null
+    if ((Take '\bמתישהו\b').Success) { $repeat = 'Someday' }
+    elseif (($m = Take ('\bב?כל\s+יום\s+' + $dayPattern)).Success) { $repeat = 'Weekly'; $days = @([array]::IndexOf($names, $m.Groups[1].Value)) }
+    elseif ((Take '\bב?כל\s+שבת\b').Success) { $repeat = 'Weekly'; $days = @(6) }
+    elseif ((Take '\bב?כל\s+יומיים\b').Success) { $repeat = 'Interval'; $every = 2 }
+    elseif (($m = Take '\bב?כל\s+([2-9]|[1-9]\d{1,2})\s+ימים\b').Success) { $repeat = 'Interval'; $every = [int]$m.Groups[1].Value }
+    elseif ((Take '\bב?כל\s+יום\b').Success) { $repeat = 'Daily' }
+    elseif ((Take '\bב?כל\s+שבוע\b').Success) { $repeat = 'Weekly' }
+    elseif ((Take '\bב?כל\s+חודש\b').Success) { $repeat = 'Monthly' }
+    elseif ((Take '\bב?כל\s+שנה\b').Success) { $repeat = 'Yearly' }
+
+    if ($repeat -ne 'Daily' -and $repeat -ne 'Someday' -and $days.Count -eq 0) {
+        $dow = -1
+        if ((Take '\bל?מחרתיים\b').Success) { $date = $today.AddDays(2) }
+        elseif ((Take '\bל?מחר\b').Success) { $date = $today.AddDays(1) }
+        elseif (($m = Take ('\b[בל]?יום\s+' + $dayPattern)).Success) { $dow = [array]::IndexOf($names, $m.Groups[1].Value) }
+        elseif ((Take '\bבשבת\b').Success) { $dow = 6 }
+        elseif ((Take '\bהיום\b').Success -and $null -ne $ts) { $date = $today }
+        if ($dow -ge 0) {
+            $date = $today.AddDays(($dow - [int]$today.DayOfWeek + 7) % 7)
+            $at = if ($null -ne $ts) { $ts } else { [TimeSpan]::FromHours(9) }
+            if ($date.Add($at) -le $now) { $date = $date.AddDays(7) }
+        }
+    }
+    if ($null -eq $ts) {
+        if ($null -ne $date -or $repeat -ne 'Once') { $ts = [TimeSpan]::FromHours(9) }
+        else {
+            # Half an hour from now can already be tomorrow.
+            $soon = $now.AddMinutes(30)
+            $ts = New-Object TimeSpan($soon.Hour, $soon.Minute, 0)
+            $date = $soon.Date
+        }
+    }
+    if ($null -eq $date) { $date = $today }
+    if ($repeat -eq 'Weekly' -and $days.Count -eq 0) { $days = @([int]$date.DayOfWeek) }
+    $title = ($script:QuickRest -replace '\s+', ' ').Trim()
     if (-not $title) { $title = $text }
-    if (-not ($timeStr -match '^\d{1,2}:\d{2}$') -or $null -eq (Get-TimeSpanSafe $timeStr)) { $timeStr = (Get-Date).AddMinutes(30).ToString('HH:mm') }
+    return [pscustomobject]@{ Title = $title; Time = $ts.ToString('hh\:mm'); Repeat = $repeat; Days = $days; Every = $every; Date = $date.ToString('yyyy-MM-dd'); Category = $category; Important = $important }
+}
+
+function Add-TaskFromText([string]$text) {
+    $q = ConvertFrom-QuickText $text
     $t = [pscustomobject]@{
         Id = [guid]::NewGuid().ToString()
-        Title = $title
+        Title = $q.Title
         Description = ''
-        Time = $timeStr
-        Repeat = 'Once'
-        Days = @()
-        Date = (Get-TodayStr)
+        Time = $q.Time
+        Repeat = $q.Repeat
+        Days = @($q.Days)
+        Date = $q.Date
+        Every = $q.Every
+        Category = $q.Category
+        Important = $q.Important
+        Created = (Get-TodayStr)
         Notify = $true
         Sound = $true
         RemindBefore = 0
         Completed = @{}
     }
+    Add-MissingFields $t
+    if ($script:TourStep -ge 0 -and (Test-TourExample $text)) { $t | Add-Member -NotePropertyName Practice -NotePropertyValue $true }
+    Skip-PastOccurrence $t
     $script:Tasks += $t
     Save-Tasks
     Refresh-List
+}
+
+function Add-QuickTask {
+    $text = $script:QuickBox.Text.Trim()
+    if (-not $text) { return }
+    Add-TaskFromText $text
     $script:QuickBox.Clear()
+}
+
+# One line that shows how the typed text was understood.
+function Get-QuickSummary([string]$text) {
+    if (-not $text.Trim()) { return 'לדוגמה: שיחת טלפון מחר 09:30 #עבודה !' }
+    $q = ConvertFrom-QuickText $text.Trim()
+    $names = @('ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת')
+    $when = switch ($q.Repeat) {
+        'Someday' { 'בלי תאריך' }
+        'Daily' { 'כל יום' }
+        'Weekly' { 'כל יום ' + $names[$q.Days[0]] }
+        'Monthly' { 'כל חודש' }
+        'Yearly' { 'כל שנה' }
+        'Interval' { "כל $($q.Every) ימים" }
+        default {
+            if ($q.Date -eq (Get-TodayStr)) { 'היום' }
+            elseif ($q.Date -eq (Get-Date).AddDays(1).ToString('yyyy-MM-dd')) { 'מחר' }
+            else { $d = Get-TaskDate $q; "יום $($names[[int]$d.DayOfWeek]) $($d.ToString('d.M'))" }
+        }
+    }
+    if ($q.Repeat -ne 'Someday') { $when += ' ' + $q.Time }
+    return (@($q.Title, $when, $q.Category, $(if ($q.Important) { 'חשוב' })) | Where-Object { $_ }) -join ' · '
+}
+
+# The small window of the system-wide shortcut.
+function Show-QuickWindow {
+    if ($null -ne $script:QuickWin) { [void]$script:QuickWin.Activate(); return }
+    $w = [System.Windows.Markup.XamlReader]::Parse((Resolve-ThemeXaml @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="הוספה מהירה" SizeToContent="WidthAndHeight" WindowStyle="None" AllowsTransparency="True" Background="Transparent" ResizeMode="NoResize"
+        ShowInTaskbar="False" Topmost="True" FlowDirection="RightToLeft" FontFamily="Segoe UI" WindowStartupLocation="CenterScreen">
+  <Border Width="460" Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="14" Padding="16,12">
+    <StackPanel>
+      <TextBox x:Name="Box" FontSize="18" BorderThickness="0" Background="Transparent" Foreground="@TEXT@" CaretBrush="@TEXT@"/>
+      <TextBlock x:Name="Hint" FontSize="12.5" Foreground="@MUT@" Margin="3,6,0,0" TextTrimming="CharacterEllipsis"/>
+    </StackPanel>
+  </Border>
+</Window>
+'@))
+    $script:QuickWin = $w
+    $script:QuickWinBox = $w.FindName('Box')
+    $script:QuickWinHint = $w.FindName('Hint')
+    $script:QuickWinHint.Text = Get-QuickSummary ''
+    $w.Content.LayoutTransform = New-Object System.Windows.Media.ScaleTransform(($script:UiScale / 100), ($script:UiScale / 100))
+    $script:QuickWinBox.Add_TextChanged({ $script:QuickWinHint.Text = Get-QuickSummary $script:QuickWinBox.Text })
+    $script:QuickWinBox.Add_KeyDown({
+        if ($_.Key -eq 'Escape') { $_.Handled = $true; Close-QuickWindow }
+        elseif ($_.Key -eq 'Enter') {
+            $_.Handled = $true
+            $text = $script:QuickWinBox.Text.Trim()
+            Close-QuickWindow
+            if ($text) { Add-TaskFromText $text }
+        }
+    })
+    $w.Add_Deactivated({ Close-QuickWindow })
+    $w.Show()
+    [void]$w.Activate()
+    [void]$script:QuickWinBox.Focus()
+}
+
+# Closing also deactivates the window, so the reference is dropped first.
+function Close-QuickWindow {
+    $w = $script:QuickWin
+    $script:QuickWin = $null
+    if ($null -ne $w) { $w.Close() }
+}
+
+# Ctrl+Alt+Space. Returns whether the shortcut is in the requested state.
+function Set-Hotkey([bool]$on) {
+    try {
+        if ($null -eq $script:Hotkey) {
+            $script:Hotkey = New-Object DailyTasksHotkey
+            $script:Hotkey.Add_Pressed({ Show-QuickWindow })
+        }
+        if (-not $on) { $script:Hotkey.Unregister(); return $true }
+        if ($script:Hotkey.Register(3, 0x20)) { return $true }
+        Write-Log 'Hotkey: Ctrl+Alt+Space is used by another program'
+    } catch { Write-Log ('Hotkey: ' + $_.Exception.Message) }
+    return $false
 }
 
 function Celebrate-Confetti([int]$count, [string]$text, [switch]$Dim) {
     try {
         $target = $script:Window
         if ($null -eq $target -or -not $target.IsLoaded) {
-            $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+            $wa = Get-WorkArea ([System.Windows.Forms.Screen]::PrimaryScreen)
             $left = [double]$wa.Left; $top = [double]$wa.Top; $width = [double]$wa.Width; $height = [double]$wa.Height
         } else {
             $left = $target.Left; $top = $target.Top
             $width = $target.ActualWidth; $height = $target.ActualHeight
         }
         if ($width -le 0 -or $height -le 0) {
-            $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+            $wa = Get-WorkArea ([System.Windows.Forms.Screen]::PrimaryScreen)
             $left = [double]$wa.Left; $top = [double]$wa.Top; $width = [double]$wa.Width; $height = [double]$wa.Height
         }
 
@@ -1430,10 +1994,8 @@ function Celebrate-Confetti([int]$count, [string]$text, [switch]$Dim) {
 
 function Build-ToastWindow($data) {
     $win = New-Object System.Windows.Window
-    # Only set an owner once the main window is actually visible; when the app
-    # starts minimized-to-tray the main window is not shown yet, and assigning an
-    # owner to a not-yet-shown window throws and drops the missed task toast.
-    if ($null -ne $script:Window -and $script:Window.IsVisible) { $win.Owner = $script:Window }
+    # No owner on purpose: Windows hides owned windows when their owner is minimized,
+    # and a reminder must not disappear together with the main window.
     $win.WindowStyle = 'None'
     $win.AllowsTransparency = $true
     $win.Background = [System.Windows.Media.Brushes]::Transparent
@@ -1518,8 +2080,29 @@ function Build-ToastWindow($data) {
         $disp.TextWrapping = 'Wrap'
         $titles.Children.Add($disp) > $null
     }
+    if ($data.Link) {
+        $linkBtn = New-Object System.Windows.Controls.Button
+        $linkBtn.Content = $data.Link.Text
+        $linkBtn.Tag = $data.Link.Url
+        $linkBtn.ToolTip = $data.Link.Url
+        $linkBtn.Style = $script:IconBtnStyle
+        $linkBtn.Foreground = Get-Brush $theme['ACCENT']
+        $linkBtn.Padding = New-Object System.Windows.Thickness(4, 2, 4, 2)
+        $linkBtn.HorizontalAlignment = 'Left'
+        $linkBtn.Add_Click({ Open-Link ([string]$this.Tag) })
+        $titles.Children.Add($linkBtn) > $null
+    }
     $top.Children.Add($titles) > $null
     $main.Children.Add($top) > $null
+    foreach ($line in @($data.Lines | Where-Object { $_ })) {
+        $lineText = New-Object System.Windows.Controls.TextBlock
+        $lineText.Text = $line
+        $lineText.FontSize = 13.5
+        $lineText.Foreground = Get-Brush $theme['TEXT2']
+        $lineText.TextTrimming = 'CharacterEllipsis'
+        $lineText.Margin = New-Object System.Windows.Thickness(0, 8, 0, 0)
+        $main.Children.Add($lineText) > $null
+    }
 
     if ($data.Rows.Count -gt 0) {
         $rowsPanel = New-Object System.Windows.Controls.StackPanel
@@ -1597,6 +2180,26 @@ function Build-ToastWindow($data) {
     }
 
     $main.Children.Add($foot) > $null
+    $foot2 = New-Object System.Windows.Controls.Primitives.UniformGrid
+    $foot2.Columns = 2
+    $foot2.Margin = New-Object System.Windows.Thickness(-4, 8, -4, 0)
+    foreach ($entry in @(@('דחה שעה', 60), @('דחה למחר בבוקר', 0))) {
+        $b = New-Object System.Windows.Controls.Button
+        $b.Content = $entry[0]
+        $b.Tag = [int]$entry[1]
+        $b.Style = $script:SecondaryBtnStyle
+        $b.FontSize = 12.5
+        $b.Height = 32
+        $b.Padding = New-Object System.Windows.Thickness(6, 0, 6, 0)
+        $b.Margin = New-Object System.Windows.Thickness(4, 0, 4, 0)
+        if ($entry[1] -eq 0) { $b.ToolTip = 'מחר ב-08:00' }
+        $b.Add_Click({ Snooze-Toast ([System.Windows.Window]::GetWindow($this)) ([int]$this.Tag) })
+        $foot2.Children.Add($b) > $null
+    }
+    $main.Children.Add($foot2) > $null
+    # The morning summary only informs: there is nothing to complete or postpone.
+    if ($data.Info) { $foot.Visibility = 'Collapsed'; $foot2.Visibility = 'Collapsed' }
+    $wrap.LayoutTransform = New-Object System.Windows.Media.ScaleTransform(($script:UiScale / 100), ($script:UiScale / 100))
     $wrap.Child = $main
     $win.Content = $wrap
 
@@ -1622,11 +2225,26 @@ function Build-ToastWindow($data) {
     return $win
 }
 
+function Get-DpiScale {
+    try {
+        $g = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+        try { return $g.DpiX / 96.0 } finally { $g.Dispose() }
+    } catch { return 1.0 }
+}
+
+# Windows reports the work area in pixels while WPF positions windows in units of
+# 1/96 inch, so at 125% or 150% display scaling the numbers must be converted.
+function Get-WorkArea($screen) {
+    $wa = $screen.WorkingArea
+    $k = Get-DpiScale
+    return New-Object System.Windows.Rect(($wa.Left / $k), ($wa.Top / $k), ($wa.Width / $k), ($wa.Height / $k))
+}
+
 function Reposition-Toasts {
     try {
         # Show toasts on the screen where the mouse currently is (multi-monitor support).
         $scr = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position)
-        $wa = $scr.WorkingArea
+        $wa = Get-WorkArea $scr
         $margin = 18.0
         $total = 0.0
         foreach ($w in @($script:OpenToasts)) {
@@ -1684,7 +2302,7 @@ function Show-DeferredToasts {
     $script:DeferredToasts = @()
     foreach ($data in $held) {
         $open = @($data.TaskIds | Where-Object { $t = Find-TaskById $_; $null -ne $t -and -not $t.Completed.ContainsKey($data.Day) })
-        if ($open.Count -eq 0) { continue }
+        if ($open.Count -eq 0 -and -not $data.Info) { continue }
         $win = Build-ToastWindow $data
         $win.Tag = $data
         Show-Toast $win
@@ -1701,7 +2319,9 @@ function Handle-ToastClosed($win) {
     Reposition-Toasts
 }
 
+# Minutes = 0 means tomorrow at 08:00.
 function Snooze-Toast($win, [int]$minutes) {
+    $until = if ($minutes -gt 0) { (Get-Date).AddMinutes($minutes) } else { (Get-Date).Date.AddDays(1).AddHours(8) }
     $data = $win.Tag
     $ids = @($data.TaskIds)
     $today = Get-TodayStr
@@ -1709,11 +2329,14 @@ function Snooze-Toast($win, [int]$minutes) {
         $t = Find-TaskById $id
         if ($null -eq $t) { continue }
         if ($t.Completed.ContainsKey($data.Day)) { continue }
-        $script:Snoozed[$id] = [pscustomobject]@{ Until = (Get-Date).AddMinutes($minutes); Day = $data.Day }
+        Add-MissingFields $t
+        $t.SnoozeDays = @($t.SnoozeDays | Select-Object -Last 49) + $today
+        $script:Snoozed[$id] = [pscustomobject]@{ Until = $until; Day = $data.Day }
         if ($script:NotifiedIds.ContainsKey($today)) {
             $script:NotifiedIds[$today] = @($script:NotifiedIds[$today] | Where-Object { $_ -ne $id })
         }
     }
+    Save-Tasks
     Save-Settings
     Close-Toast $win
 }
@@ -1754,17 +2377,18 @@ function Show-Notifications([object[]]$taskList, [string]$day = '') {
         # A carried-over reminder must not swallow today's own occurrence. An early
         # reminder for tomorrow is marked under tomorrow, so it will not repeat.
         if ([string]::CompareOrdinal($day, $today) -lt 0) { continue }
-        if (-not $script:NotifiedIds.ContainsKey($day)) { $script:NotifiedIds[$day] = @() }
-        if ($script:NotifiedIds[$day] -notcontains $t.Id) {
-            $script:NotifiedIds[$day] = @($script:NotifiedIds[$day]) + $t.Id
-        }
+        Set-Notified $t.Id $day
     }
+    Save-Settings
+    $timePrefix = if ([string]::CompareOrdinal($day, $today) -gt 0) { 'מחר ' } else { '' }
+    foreach ($t in $taskList) { $script:LastShown[[string]$t.Id] = Get-Date }
     if ($taskList.Count -eq 1) {
         $one = $taskList[0]
-        $disp = $one.Time
-        if ($one.Description) { $disp = $one.Time + ' • ' + $one.Description }
+        $disp = $timePrefix + $one.Time
+        if ($one.Description) { $disp += ' • ' + $one.Description }
         $data = [pscustomobject]@{
             Header = $one.Title
+            Link = @(Get-Links ($one.Title + ' ' + $one.Description))[0]
             Display = $disp
             Rows = @()
             Multi = $false
@@ -1773,14 +2397,14 @@ function Show-Notifications([object[]]$taskList, [string]$day = '') {
             DoneCount = 0
         }
     } else {
-        $sorted = @($taskList | Sort-Object -Property Time)
+        $sorted = @($taskList | Sort-Object -Property { Get-TimeSpanSafe $_.Time })
         $rows = @()
         foreach ($t in $sorted) {
             $rows += [pscustomobject]@{ Id = $t.Id; Title = $t.Title }
         }
         $data = [pscustomobject]@{
             Header = ($sorted.Count.ToString() + ' משימות מחכות')
-            Display = 'הגיע הזמן' + ' • ' + $sorted[0].Time
+            Display = if ($timePrefix) { $timePrefix + $sorted[0].Time } else { 'הגיע הזמן' + ' • ' + $sorted[0].Time }
             Rows = @($rows)
             Multi = $true
             TaskIds = @($sorted.Id)
@@ -1833,10 +2457,219 @@ function Handle-RowDone($rb) {
     } catch {}
 }
 
+# An important task comes back every 10 minutes from its hour until it is done.
+function Test-RemindAgain($t, [datetime]$now) {
+    if (-not $t.Important) { return $false }
+    $ts = Get-TimeSpanSafe $t.Time
+    if ($null -eq $ts -or $now -lt $now.Date.Add($ts)) { return $false }
+    foreach ($data in @($script:OpenToasts | ForEach-Object { $_.Tag }) + @($script:DeferredToasts)) {
+        if ($null -ne $data -and @($data.TaskIds) -contains $t.Id) { return $false }
+    }
+    $id = [string]$t.Id
+    # Not shown since the app started: count from now.
+    if (-not $script:LastShown.ContainsKey($id)) { $script:LastShown[$id] = $now; return $false }
+    return ($now - $script:LastShown[$id]).TotalMinutes -ge 10
+}
+
+function Get-SortedDay([datetime]$day) {
+    return @($script:Tasks | Where-Object { Test-TaskOnDate $_ $day } | Sort-Object -Property { Get-TimeSpanSafe $_.Time })
+}
+
+# Once a day, between 08:00 and noon.
+function Show-MorningSummary([datetime]$now) {
+    $today = Get-TodayStr
+    if (-not $script:MorningOn -or $script:MorningDay -eq $today -or $now.Hour -lt 8 -or $now.Hour -ge 12) { return }
+    $script:MorningDay = $today
+    Save-Settings
+    $open = @(Get-SortedDay $now | Where-Object { -not (Test-TaskDone $_) })
+    $late = @($script:Tasks | Where-Object { (Test-Overdue $_) -and -not (Test-TaskDone $_) }).Count
+    if ($open.Count -eq 0 -and $late -eq 0) { return }
+    $lines = @($open | Select-Object -First 8 | ForEach-Object { "$($_.Time)  $($_.Title)" })
+    if ($open.Count -gt 8) { $lines += "ועוד $($open.Count - 8)" }
+    $data = [pscustomobject]@{
+        Header = 'בוקר טוב'
+        Display = "$($open.Count) משימות להיום" + $(if ($late) { ", $late באיחור" })
+        Lines = $lines; Rows = @(); Multi = $false; TaskIds = @(); Day = $today; DoneCount = 0; Info = $true
+    }
+    $win = Build-ToastWindow $data
+    $win.Tag = $data
+    Show-Toast $win
+    if ($script:SoundEnabled) { Play-TaskSound }
+}
+
+# ---------------------------------------------------------------------------
+# Month view and weekly summary
+# ---------------------------------------------------------------------------
+
+function New-Text([string]$text, [double]$size = 13, [string]$token = 'TEXT', [string]$weight = 'Normal') {
+    $b = New-Object System.Windows.Controls.TextBlock
+    $b.Text = $text
+    $b.FontSize = $size
+    $b.FontWeight = $weight
+    $b.TextWrapping = 'Wrap'
+    $b.Foreground = Get-Brush $script:ThemeTokens[$token]
+    return $b
+}
+
+function Show-MonthDialog {
+    $today = (Get-Date).Date
+    $script:MonthDay = $today
+    $script:MonthFirst = $today.AddDays(1 - $today.Day)
+    $script:MonthBox = New-Object System.Windows.Controls.StackPanel
+    Update-MonthView
+    [void](Show-MessageDialog $script:MonthBox 'לוח חודשי' -OkText 'סגירה')
+}
+
+function Update-MonthView {
+    $box = $script:MonthBox
+    $box.Children.Clear()
+    $he = New-Object System.Globalization.CultureInfo('he-IL')
+    $nav = New-Object System.Windows.Controls.DockPanel
+    # In a right-to-left panel "Left" is the visual right side; each arrow points outwards.
+    foreach ($n in @(@('Left', -1, 0xE76C, 'החודש הקודם'), @('Right', 1, 0xE76B, 'החודש הבא'))) {
+        $b = New-Object System.Windows.Controls.Button
+        $arrow = New-Object System.Windows.Controls.TextBlock
+        $arrow.Text = [string][char]$n[2]
+        $arrow.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe MDL2 Assets')
+        $b.Content = $arrow
+        $b.Width = 32; $b.Height = 32
+        $b.Style = $script:IconBtnStyle
+        $b.ToolTip = $n[3]
+        $b.Tag = $n[1]
+        $b.Add_Click({ $script:MonthFirst = $script:MonthFirst.AddMonths([int]$this.Tag); $script:MonthDay = $script:MonthFirst; Update-MonthView })
+        [System.Windows.Controls.DockPanel]::SetDock($b, $n[0])
+        $nav.Children.Add($b) > $null
+    }
+    $name = New-Text $script:MonthFirst.ToString('MMMM yyyy', $he) 15 'TEXT' 'SemiBold'
+    $name.HorizontalAlignment = 'Center'
+    $name.VerticalAlignment = 'Center'
+    $nav.Children.Add($name) > $null
+    $box.Children.Add($nav) > $null
+
+    $grid = New-Object System.Windows.Controls.Primitives.UniformGrid
+    $grid.Columns = 7
+    foreach ($l in 'א', 'ב', 'ג', 'ד', 'ה', 'ו', 'ש') {
+        $h = New-Text $l 12 'MUT'
+        $h.HorizontalAlignment = 'Center'
+        $grid.Children.Add($h) > $null
+    }
+    for ($i = 0; $i -lt [int]$script:MonthFirst.DayOfWeek; $i++) { $grid.Children.Add((New-Object System.Windows.Controls.Border)) > $null }
+    $count = [datetime]::DaysInMonth($script:MonthFirst.Year, $script:MonthFirst.Month)
+    for ($i = 0; $i -lt $count; $i++) {
+        $d = $script:MonthFirst.AddDays($i)
+        $n = @($script:Tasks | Where-Object { Test-TaskOnDate $_ $d }).Count
+        $picked = $d -eq $script:MonthDay
+        $cell = New-Object System.Windows.Controls.StackPanel
+        $num = New-Text ([string]$d.Day) 13 'TEXT' $(if ($d -eq (Get-Date).Date) { 'Bold' } else { 'Normal' })
+        $dot = New-Text $(if ($n) { [string]$n } else { ' ' }) 10 'ACCENT' 'SemiBold'
+        if ($d -eq (Get-Date).Date) { $num.Foreground = Get-Brush $script:ThemeTokens['ACCENT'] }
+        if ($picked) { $num.Foreground = Get-Brush '#FFFFFF'; $dot.Foreground = Get-Brush '#FFFFFF' }
+        foreach ($x in $num, $dot) { $x.HorizontalAlignment = 'Center'; $cell.Children.Add($x) > $null }
+        $b = New-Object System.Windows.Controls.Button
+        $b.Content = $cell
+        $b.Height = 40
+        $b.Padding = New-Object System.Windows.Thickness(0)
+        $b.Margin = New-Object System.Windows.Thickness(1)
+        $b.Style = if ($picked) { $script:PrimaryBtnStyle } else { $script:IconBtnStyle }
+        $b.Tag = $d
+        $b.ToolTip = "$n משימות"
+        $b.Add_Click({ $script:MonthDay = [datetime]$this.Tag; Update-MonthView })
+        $grid.Children.Add($b) > $null
+    }
+    $box.Children.Add($grid) > $null
+
+    $title = New-Text $script:MonthDay.ToString('dddd, d בMMMM', $he) 13 'TEXT' 'SemiBold'
+    $title.Margin = New-Object System.Windows.Thickness(0, 10, 0, 4)
+    $box.Children.Add($title) > $null
+    $list = New-Object System.Windows.Controls.StackPanel
+    $key = $script:MonthDay.ToString('yyyy-MM-dd')
+    foreach ($t in @(Get-SortedDay $script:MonthDay)) {
+        $done = $t.Completed.ContainsKey($key) -or ($t.Repeat -eq 'Once' -and (Test-TaskDone $t))
+        $line = New-Text "$($t.Time)  $($t.Title)" 13 $(if ($done) { 'MUT' } else { 'TEXT2' })
+        if ($done) { $line.TextDecorations = [System.Windows.TextDecorations]::Strikethrough }
+        $line.Margin = New-Object System.Windows.Thickness(0, 2, 0, 2)
+        $list.Children.Add($line) > $null
+    }
+    if ($list.Children.Count -eq 0) { $list.Children.Add((New-Text 'אין משימות ביום הזה' 13 'MUT')) > $null }
+    $scroll = New-Object System.Windows.Controls.ScrollViewer
+    $scroll.VerticalScrollBarVisibility = 'Auto'
+    $scroll.Height = 110
+    $scroll.Content = $list
+    $box.Children.Add($scroll) > $null
+}
+
+# The last seven days, today included. A day counts what was planned for it or done on it.
+function Get-WeekStats {
+    $days = @()
+    foreach ($i in 6..0) {
+        $d = (Get-Date).Date.AddDays(-$i)
+        $key = $d.ToString('yyyy-MM-dd')
+        $total = 0; $done = 0
+        foreach ($t in $script:Tasks) {
+            if ($t.Completed.ContainsKey($key)) { $total++; $done++; continue }
+            if (-not (Test-TaskOnDate $t $d)) { continue }
+            # A repeating task is not held against days before it existed.
+            $since = [string]$t.Created
+            if (-not $since) { $since = [string](@($t.Completed.Keys) + (Get-TodayStr) | Sort-Object | Select-Object -First 1) }
+            if ($t.Repeat -ne 'Once' -and [string]::CompareOrdinal($key, $since) -lt 0) { continue }
+            $total++
+        }
+        $days += [pscustomobject]@{ Day = $d; Done = $done; Total = $total }
+    }
+    $from = (Get-Date).Date.AddDays(-6).ToString('yyyy-MM-dd')
+    $delayed = @(foreach ($t in $script:Tasks) {
+        $n = @($t.SnoozeDays | Where-Object { $_ -and [string]::CompareOrdinal([string]$_, $from) -ge 0 }).Count
+        if ($n -ge 2) { [pscustomobject]@{ Title = $t.Title; Count = $n } }
+    })
+    return [pscustomobject]@{ Days = $days; Delayed = @($delayed | Sort-Object Count -Descending | Select-Object -First 3) }
+}
+
+function Show-WeekDialog {
+    $stats = Get-WeekStats
+    $he = New-Object System.Globalization.CultureInfo('he-IL')
+    $box = New-Object System.Windows.Controls.StackPanel
+    $done = [int]($stats.Days | Measure-Object Done -Sum).Sum
+    $total = [int]($stats.Days | Measure-Object Total -Sum).Sum
+    $box.Children.Add((New-Text $(if ($total) { "השלמתם $done מתוך $total משימות בשבעת הימים האחרונים" } else { 'עדיין אין משימות לסכם' }) 14 'TEXT2')) > $null
+    foreach ($d in $stats.Days) {
+        $row = New-Object System.Windows.Controls.DockPanel
+        $row.Margin = New-Object System.Windows.Thickness(0, 9, 0, 0)
+        $name = New-Text $d.Day.ToString('dddd', $he) 13 'TEXT2'
+        $name.Width = 90
+        [System.Windows.Controls.DockPanel]::SetDock($name, 'Left')
+        $num = New-Text $(if ($d.Total) { "$($d.Done) מתוך $($d.Total)" } else { 'אין' }) 12.5 'MUT'
+        $num.Width = 74
+        $num.Margin = New-Object System.Windows.Thickness(10, 0, 0, 0)
+        [System.Windows.Controls.DockPanel]::SetDock($num, 'Right')
+        $track = New-Object System.Windows.Controls.Grid
+        $track.Height = 8
+        $track.Background = Get-Brush $script:ThemeTokens['TRACK']
+        foreach ($part in $d.Done, ([math]::Max($(if ($d.Total) { 0 } else { 1 }), $d.Total - $d.Done))) {
+            $col = New-Object System.Windows.Controls.ColumnDefinition
+            $col.Width = New-Object System.Windows.GridLength($part, [System.Windows.GridUnitType]::Star)
+            $track.ColumnDefinitions.Add($col) > $null
+        }
+        $fill = New-Object System.Windows.Controls.Border
+        $fill.Background = Get-Brush $script:ThemeTokens['ACCENT']
+        $track.Children.Add($fill) > $null
+        foreach ($x in $name, $num, $track) { $row.Children.Add($x) > $null }
+        $box.Children.Add($row) > $null
+    }
+    if ($stats.Delayed.Count) {
+        $h = New-Text 'נדחו שוב ושוב' 13 'TEXT' 'SemiBold'
+        $h.Margin = New-Object System.Windows.Thickness(0, 16, 0, 2)
+        $box.Children.Add($h) > $null
+        foreach ($x in $stats.Delayed) { $box.Children.Add((New-Text "$($x.Title): $($x.Count) פעמים" 13 'TEXT2')) > $null }
+    }
+    [void](Show-MessageDialog $box 'סיכום שבועי' -OkText 'סגירה')
+}
+
 function On-Tick {
     if ($script:Exiting) { return }
     try {
         Show-DeferredToasts
+        Backup-Tasks
+        if ((Test-DarkTheme) -ne $script:IsDark) { Refresh-Theme }
         $now = Get-Date
         $today = Get-TodayStr
         $cut = $now.AddMinutes(-0.5)
@@ -1859,24 +2692,19 @@ function On-Tick {
                 continue
             }
             $t = Find-TaskById $id
-            if ($null -eq $t -or -not $t.Notify -or $t.Completed.ContainsKey($day)) { continue }
+            if ($null -eq $t -or -not $t.Notify -or $t.Completed.ContainsKey($day) -or ($t.Repeat -eq 'Once' -and (Test-TaskDone $t))) { continue }
             if (-not $carried.ContainsKey($day)) { $carried[$day] = @() }
             $carried[$day] = @($carried[$day]) + $t
         }
         if ($expired.Count -gt 0) { Save-Settings }
         foreach ($day in @($carried.Keys)) { Show-Notifications $carried[$day] $day }
         $due = @()
-        $nowDow = [int]$now.DayOfWeek
         foreach ($t in $script:Tasks) {
-            $isToday = $false
-            if ($t.Repeat -eq 'Once') { $isToday = ($t.Date -eq $today) }
-            elseif ($t.Repeat -eq 'Weekly') { $isToday = ($t.Days -contains $nowDow) }
-            else { $isToday = $true }
-            if (-not $isToday) { continue }
+            if (-not (Test-TaskOnDate $t $now)) { continue }
             if (-not $t.Notify) { continue }
             if ($t.Completed.ContainsKey($today)) { continue }
             if ($script:Snoozed.ContainsKey($t.Id)) { continue }
-            if ($script:NotifiedIds.ContainsKey($today) -and $script:NotifiedIds[$today] -contains $t.Id) { continue }
+            if ($script:NotifiedIds.ContainsKey($today) -and $script:NotifiedIds[$today] -contains $t.Id -and -not (Test-RemindAgain $t $now)) { continue }
             $ts = Get-TimeSpanSafe $t.Time
             if ($null -eq $ts) { continue }
             $target = (Get-Date).Date.Add($ts)
@@ -1889,6 +2717,7 @@ function On-Tick {
             Show-Notifications $due
         }
         Show-EarlyReminders $now
+        Show-MorningSummary $now
         if (($now - $script:TodoistLastSync).TotalMinutes -ge 15) { Start-TodoistSync }
         # Keep the "בעוד X דקות" counters fresh without losing the scroll position.
         if ($script:Window.IsVisible) { Refresh-List }
@@ -1902,8 +2731,7 @@ function Show-EarlyReminders([datetime]$now) {
     $due = @()
     foreach ($t in $script:Tasks) {
         if (-not $t.Notify -or $t.RemindBefore -le 0) { continue }
-        if ($t.Repeat -eq 'Once') { if ($t.Date -ne $day) { continue } }
-        elseif ($t.Repeat -eq 'Weekly') { if ($t.Days -notcontains [int]$next.DayOfWeek) { continue } }
+        if (-not (Test-TaskOnDate $t $next)) { continue }
         if ($t.Completed.ContainsKey($day) -or $script:Snoozed.ContainsKey($t.Id)) { continue }
         if ($script:NotifiedIds.ContainsKey($day) -and $script:NotifiedIds[$day] -contains $t.Id) { continue }
         $ts = Get-TimeSpanSafe $t.Time
@@ -1913,17 +2741,22 @@ function Show-EarlyReminders([datetime]$now) {
     if ($due.Count -gt 0) { Show-Notifications $due $day }
 }
 
+function Set-Notified([string]$id, [string]$day) {
+    if (@($script:NotifiedIds[$day]) -notcontains $id) { $script:NotifiedIds[$day] = @($script:NotifiedIds[$day] | Where-Object { $_ }) + $id }
+}
+
+# A new repeating task whose hour already passed today starts reminding from the next time.
+function Skip-PastOccurrence($t) {
+    $ts = Get-TimeSpanSafe $t.Time
+    if ($t.Repeat -ne 'Once' -and $null -ne $ts -and (Get-Date) -ge (Get-Date).Date.Add($ts)) { Set-Notified $t.Id (Get-TodayStr); Save-Settings }
+}
+
 function Initialize-Notified {
     $today = Get-TodayStr
-    $nowDow = [int](Get-Date).DayOfWeek
     $now = Get-Date
     $already = @()
     foreach ($t in $script:Tasks) {
-        $isToday = $false
-        if ($t.Repeat -eq 'Once') { $isToday = ($t.Date -eq $today) }
-        elseif ($t.Repeat -eq 'Weekly') { $isToday = ($t.Days -contains $nowDow) }
-        else { $isToday = $true }
-        if (-not $isToday) { continue }
+        if (-not (Test-TaskOnDate $t $now)) { continue }
         if (-not $t.Notify) { continue }
         if ($t.Completed.ContainsKey($today)) { continue }
         # Still snoozed from before the restart: On-Tick brings it back, not the missed toast.
@@ -1932,11 +2765,11 @@ function Initialize-Notified {
         if ($null -eq $ts) { continue }
         $target = (Get-Date).Date.Add($ts)
         if ($t.RemindBefore -gt 0) { $target = $target.AddMinutes(-$t.RemindBefore) }
+        # Only the early reminder has passed: On-Tick shows it, unless it was shown before the restart.
+        if ($now -lt (Get-Date).Date.Add($ts)) { continue }
         if ($now -ge $target) { $already += $t.Id }
     }
-    if ($already.Count -gt 0) {
-        $script:NotifiedIds[$today] = @($already)
-    }
+    foreach ($id in $already) { Set-Notified $id $today }
     # Return the missed ids so the caller can surface a "missed tasks" toast.
     return @($already)
 }
@@ -1951,28 +2784,13 @@ function Reset-TaskNotificationState([string]$id) {
         if ($script:NotifiedIds.ContainsKey($today)) {
             $script:NotifiedIds[$today] = @($script:NotifiedIds[$today] | Where-Object { $_ -ne $id })
         }
-        if ($script:Snoozed.ContainsKey($id)) { $script:Snoozed.Remove($id); Save-Settings }
+        if ($script:Snoozed.ContainsKey($id)) { $script:Snoozed.Remove($id) }
         $next = (Get-Date).AddDays(1).ToString('yyyy-MM-dd')
         if ($script:NotifiedIds.ContainsKey($next)) {
             $script:NotifiedIds[$next] = @($script:NotifiedIds[$next] | Where-Object { $_ -ne $id })
         }
+        Save-Settings
     } catch { Write-Log ('Reset-TaskNotificationState: ' + $_.Exception.Message) }
-}
-
-# Reorders a task by moving it one position in the list (drag & drop / keyboard order)
-function Move-Task([string]$id, [int]$delta) {
-    $idx = -1
-    for ($i = 0; $i -lt $script:Tasks.Count; $i++) {
-        if ($script:Tasks[$i].Id -eq $id) { $idx = $i; break }
-    }
-    if ($idx -lt 0) { return }
-    $newIdx = $idx + $delta
-    if ($newIdx -lt 0 -or $newIdx -ge $script:Tasks.Count) { return }
-    $item = $script:Tasks[$idx]
-    $script:Tasks.RemoveAt($idx)
-    $script:Tasks.Insert($newIdx, $item)
-    Save-Tasks
-    Refresh-List
 }
 
 function Find-ListBoxItemAt($list, [System.Windows.Point]$pos) {
@@ -2161,6 +2979,7 @@ function Test-NewerVersion([string]$tag) {
 }
 
 function Start-UpdateCheck([switch]$Manual) {
+    if ($Manual) { $script:UpdateManual = $true }
     if ($script:UpdateChecking) { return }
     $script:UpdateChecking = $true
     try {
@@ -2175,11 +2994,13 @@ function Start-UpdateCheck([switch]$Manual) {
                 return @{
                     Tag  = [string]$r.tag_name
                     Down = [string]$asset.browser_download_url
+                    Digest = [string]$asset.digest
                 }
             } catch { return $null }
         } -ArgumentList $script:UpdateUrl
     } catch {
         $script:UpdateChecking = $false
+        $script:UpdateManual = $false
         if ($Manual) { [void](Show-MessageDialog 'לא ניתן היה לבדוק עדכונים. בדקו את חיבור האינטרנט ונסו שוב.' 'בדיקת עדכונים') }
         return
     }
@@ -2194,6 +3015,9 @@ function Start-UpdateCheck([switch]$Manual) {
 function Complete-UpdateCheck {
     if ($null -eq $script:UpdateJob) { return }
     if ($script:UpdateJob.State -ne 'Completed' -and $script:UpdateJob.State -ne 'Failed') { return }
+    # Wait for a visible window without an open dialog: the update dialog would replace
+    # a pending question, and in a hidden window it would block Todoist updates.
+    if (-not $script:Window.IsVisible -or $script:DlgOverlay.Visibility -eq 'Visible') { return }
     $job = $script:UpdateJob
     $script:UpdateJob = $null
     try { $script:UpdateTimer.Stop() } catch {}
@@ -2201,9 +3025,16 @@ function Complete-UpdateCheck {
     $info = $null
     try { $info = @(Receive-Job -Job $job) | Select-Object -First 1 } catch { $info = $null }
     try { Remove-Job -Job $job -Force } catch {}
-    if ($null -eq $info -or [string]::IsNullOrWhiteSpace([string]$info.Tag)) { return }
+    $manual = $script:UpdateManual
+    $script:UpdateManual = $false
+    if ($null -eq $info -or [string]::IsNullOrWhiteSpace([string]$info.Tag)) {
+        if ($manual) { [void](Show-MessageDialog 'לא ניתן היה לבדוק עדכונים. בדקו את חיבור האינטרנט ונסו שוב.' 'בדיקת עדכונים') }
+        return
+    }
     if (Test-NewerVersion ([string]$info.Tag)) {
         Show-UpdateDialog $info
+    } elseif ($manual) {
+        [void](Show-MessageDialog "הגרסה שלכם מעודכנת ($($script:AppVersion))." 'בדיקת עדכונים')
     }
 }
 
@@ -2224,6 +3055,8 @@ function Show-UpdateDialog($info) {
     $script:DlgMsgContent.Visibility = 'Visible'
 
     $frame = New-Object System.Windows.Threading.DispatcherFrame
+    # The edit dialog may be waiting underneath; its frame is put back afterwards.
+    $prevFrame = $script:DlgFrame
     $script:DlgFrame = $frame
 
     $stack = New-Object System.Windows.Controls.StackPanel
@@ -2274,6 +3107,7 @@ function Show-UpdateDialog($info) {
             $script:UpdateDlBtn.IsEnabled = $false
             $script:UpdateLaterBtn.IsEnabled = $false
             $script:UpdateMsg.Text = 'מורידים את הגרסה החדשה... זה עלול לקחת כמה רגעים.'
+            $script:DownloadDigest = [string]$info.Digest
             Start-UpdateDownload ([string]$info.Down)
         } elseif ($script:UpdatePhase -eq 'ready') {
             Close-UpdateDialog 'install'
@@ -2289,8 +3123,20 @@ function Show-UpdateDialog($info) {
 
     $script:DlgOverlay.Visibility = 'Visible'
     [System.Windows.Threading.Dispatcher]::PushFrame($frame)
-    if ($script:DlgFrame -eq $frame) { $script:DlgFrame = $null }
+    $script:DlgFrame = $prevFrame
     if ($script:DlgResult -eq 'install') { Launch-Installer }
+}
+
+# The installer runs only if it is byte for byte the file GitHub published.
+function Test-InstallerDigest([string]$path, [string]$digest) {
+    if ($digest -notmatch '^sha256:([0-9a-fA-F]{64})$') { return $false }
+    $expected = $Matches[1]
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $fs = [System.IO.File]::OpenRead($path)
+        try { $actual = [BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '') } finally { $fs.Dispose(); $sha.Dispose() }
+        return $actual -eq $expected
+    } catch { return $false }
 }
 
 function Start-UpdateDownload([string]$url) {
@@ -2336,14 +3182,16 @@ function Complete-UpdateDownload {
     $ok = $false
     try { $ok = [bool](Receive-Job -Job $job) } catch { $ok = $false }
     try { Remove-Job -Job $job -Force } catch {}
-    if ($ok -and (Test-Path -LiteralPath $script:DownloadTarget)) {
+    $verified = $ok -and (Test-InstallerDigest $script:DownloadTarget $script:DownloadDigest)
+    if ($ok -and -not $verified) { Write-Log 'Update: the downloaded installer does not match the published checksum' }
+    if ($verified) {
         $script:UpdatePhase = 'ready'
         if ($null -ne $script:UpdateMsg) { $script:UpdateMsg.Text = 'ההורדה הושלמה! לחצו "התקן עכשיו" כדי להתקין את הגרסה החדשה.' }
         if ($null -ne $script:UpdateDlBtn) { $script:UpdateDlBtn.Content = 'התקן עכשיו'; $script:UpdateDlBtn.IsEnabled = $true }
         if ($null -ne $script:UpdateLaterBtn) { $script:UpdateLaterBtn.IsEnabled = $true }
     } else {
         $script:UpdatePhase = 'failed'
-        if ($null -ne $script:UpdateMsg) { $script:UpdateMsg.Text = 'ההורדה נכשלה. נסו שוב מאוחר יותר, או הורידו ידנית מדף המהדורות באתר.' }
+        if ($null -ne $script:UpdateMsg) { $script:UpdateMsg.Text = if ($ok) { 'הקובץ שהורד לא עבר אימות, ולכן לא יותקן. נסו שוב מאוחר יותר.' } else { 'ההורדה נכשלה. נסו שוב מאוחר יותר, או הורידו ידנית מדף המהדורות באתר.' } }
         if ($null -ne $script:UpdateDlBtn) { $script:UpdateDlBtn.IsEnabled = $false }
         if ($null -ne $script:UpdateLaterBtn) { $script:UpdateLaterBtn.Content = 'סגירה'; $script:UpdateLaterBtn.IsEnabled = $true }
     }
@@ -2351,7 +3199,11 @@ function Complete-UpdateDownload {
 
 function Launch-Installer {
     $exe = $script:DownloadTarget
-    if (-not (Test-Path -LiteralPath $exe)) { return }
+    if (-not (Test-InstallerDigest $exe $script:DownloadDigest)) {
+        Write-Log 'Update: the installer changed after it was verified'
+        [void](Show-MessageDialog 'קובץ ההתקנה לא עבר אימות, ולכן לא הופעל.' 'עדכון')
+        return
+    }
     try { Start-Process -FilePath $exe } catch {}
     # Script-scoped on purpose: a local captured by the tick delegate is $null by the
     # time it fires, which left the app running instead of quitting for the installer.
@@ -2364,7 +3216,8 @@ function Launch-Installer {
     $script:InstallExitTimer.Start()
 }
 
-function Show-MessageDialog([string]$message, [string]$title, [switch]$Confirm) {
+# $message: text, or an element to show in its place.
+function Show-MessageDialog($message, [string]$title, [switch]$Confirm, [string]$OkText = 'אישור') {
     if ($null -eq $script:DlgMsgContent) { return 'no' }
     $script:DlgMsgWasOpen = ($script:DlgOverlay.Visibility -eq 'Visible')
     $script:DlgMsgContent.Children.Clear()
@@ -2379,12 +3232,15 @@ function Show-MessageDialog([string]$message, [string]$title, [switch]$Confirm) 
     $head.Margin = New-Object System.Windows.Thickness(0, 0, 0, 10)
     $script:DlgMsgContent.Children.Add($head) > $null
 
-    $msg = New-Object System.Windows.Controls.TextBlock
-    $msg.Text = $message
-    $msg.FontSize = 14
-    $msg.Foreground = Get-Brush '#374151'
-    $msg.TextWrapping = 'Wrap'
-    $msg.MaxWidth = 430
+    if ($message -is [System.Windows.UIElement]) { $msg = $message }
+    else {
+        $msg = New-Object System.Windows.Controls.TextBlock
+        $msg.Text = [string]$message
+        $msg.FontSize = 14
+        $msg.Foreground = Get-Brush '#374151'
+        $msg.TextWrapping = 'Wrap'
+        $msg.MaxWidth = 430
+    }
     $script:DlgMsgContent.Children.Add($msg) > $null
 
     $bar = New-Object System.Windows.Controls.StackPanel
@@ -2393,6 +3249,8 @@ function Show-MessageDialog([string]$message, [string]$title, [switch]$Confirm) 
     $bar.Margin = New-Object System.Windows.Thickness(0, 18, 0, 0)
 
     $frame = New-Object System.Windows.Threading.DispatcherFrame
+    # The edit dialog may be waiting underneath; its frame is put back afterwards.
+    $prevFrame = $script:DlgFrame
     $script:DlgFrame = $frame
 
     if ($Confirm) {
@@ -2412,7 +3270,7 @@ function Show-MessageDialog([string]$message, [string]$title, [switch]$Confirm) 
         $bar.Children.Add($cancelBtn) > $null
 
         $okBtn = New-Object System.Windows.Controls.Button
-        $okBtn.Content = 'מחיקה'
+        $okBtn.Content = $OkText
         $okBtn.Width = 92
         $okBtn.Height = 36
         $okBtn.FontSize = 13
@@ -2426,7 +3284,7 @@ function Show-MessageDialog([string]$message, [string]$title, [switch]$Confirm) 
         $bar.Children.Add($okBtn) > $null
     } else {
         $okBtn = New-Object System.Windows.Controls.Button
-        $okBtn.Content = 'אישור'
+        $okBtn.Content = $OkText
         $okBtn.Width = 92
         $okBtn.Height = 36
         $okBtn.FontSize = 13
@@ -2444,7 +3302,7 @@ function Show-MessageDialog([string]$message, [string]$title, [switch]$Confirm) 
 
     $script:DlgOverlay.Visibility = 'Visible'
     [System.Windows.Threading.Dispatcher]::PushFrame($frame)
-    if ($script:DlgFrame -eq $frame) { $script:DlgFrame = $null }
+    $script:DlgFrame = $prevFrame
     return $script:DlgResult
 }
 
@@ -2463,7 +3321,7 @@ function Close-DialogOverlay {
 function New-ImportedTask([string]$externalId, [string]$title, [string]$desc, [string]$time, [string]$repeat, $days, [string]$date, [bool]$notify, [int]$remind) {
     [pscustomobject]@{
         Id = [Guid]::NewGuid().ToString(); Title = $title; Description = $desc; Time = $time
-        Repeat = $repeat; Days = @($days); Date = $date; Completed = @{}
+        Repeat = $repeat; Days = @($days); Date = $date; Every = 0; Completed = @{}
         Notify = $notify; Sound = $true; RemindBefore = $remind; ExternalId = $externalId
     }
 }
@@ -2508,7 +3366,7 @@ function Import-IcsText([string]$text) {
         if ($line.StartsWith('BEGIN:')) { $nested++; continue }
         if ($nested -gt 0) {
             if ($line.StartsWith('END:')) { $nested-- }
-            elseif ($line -match '^TRIGGER[^:]*:-PT(\d+)M$') { $trigger = [int]$Matches[1] }
+            elseif ($line -match '^TRIGGER[^:]*:-P(?:T(\d+)M|T(\d+)H|(\d+)D)$') { $trigger = [int]$Matches[1] + 60 * [int]$Matches[2] + 1440 * [int]$Matches[3] }
             continue
         }
         if ($line -ne 'END:VEVENT' -and $line -ne 'END:VTODO') {
@@ -2526,10 +3384,11 @@ function Import-IcsText([string]$text) {
         $when = ConvertFrom-IcsDate ([string]$v[$startKey]) ([string]$v["$startKey.TZID"])
         if (-not $title -or $null -eq $when -or $v['RECURRENCE-ID'] -or @('CANCELLED', 'COMPLETED') -contains $v['STATUS']) { $skipped++; continue }
 
-        $repeat = 'Once'; $days = @()
+        $repeat = 'Once'; $days = @(); $every = 0
         if ($v['RRULE']) {
             $r = @{}
             foreach ($part in ([string]$v['RRULE']) -split ';') { $kv = $part -split '=', 2; $r[$kv[0]] = $kv[1] }
+            $dayOfMonth = $when.When.Day
             $extra = @($r.Keys | Where-Object { @('FREQ', 'INTERVAL', 'BYDAY', 'WKST') -notcontains $_ })
             $simple = ($extra.Count -eq 0) -and (-not $r['INTERVAL'] -or $r['INTERVAL'] -eq '1')
             $byDay = @()
@@ -2537,8 +3396,17 @@ function Import-IcsText([string]$text) {
                 foreach ($c in $r['BYDAY'] -split ',') { if ($codes.ContainsKey($c)) { $byDay += $codes[$c] } else { $simple = $false } }
             }
             # Anything the app cannot express exactly is skipped, never approximated.
-            if (-not $simple -or @('DAILY', 'WEEKLY') -notcontains $r['FREQ']) { $skipped++; continue }
-            if ($r['FREQ'] -eq 'DAILY' -and $byDay.Count -eq 0) { $repeat = 'Daily' }
+            $lastDays = (28..31 | Where-Object { $_ -le $dayOfMonth }) -join ','
+            $ownDay = (-not $r['BYSETPOS'] -and $dayOfMonth -le 28 -and (-not $r['BYMONTHDAY'] -or $r['BYMONTHDAY'] -eq "$dayOfMonth")) -or
+                      ($dayOfMonth -gt 28 -and $r['BYSETPOS'] -eq '-1' -and $r['BYMONTHDAY'] -eq $lastDays) -or
+                      ($r['FREQ'] -eq 'YEARLY' -and $when.When.ToString('MMdd') -ne '0229' -and -not $r['BYSETPOS'] -and (-not $r['BYMONTHDAY'] -or $r['BYMONTHDAY'] -eq "$dayOfMonth"))
+            $ownMonth = -not $r['BYMONTH'] -or ($r['FREQ'] -eq 'YEARLY' -and $r['BYMONTH'] -eq "$($when.When.Month)")
+            $dateRule = @($extra | Where-Object { @('BYMONTHDAY', 'BYMONTH', 'BYSETPOS') -notcontains $_ }).Count -eq 0 -and -not $r['BYDAY'] -and (-not $r['INTERVAL'] -or $r['INTERVAL'] -eq '1')
+            if ($dateRule -and $ownDay -and $ownMonth -and $r['FREQ'] -eq 'MONTHLY') { $repeat = 'Monthly' }
+            elseif ($dateRule -and $ownDay -and $ownMonth -and $r['FREQ'] -eq 'YEARLY') { $repeat = 'Yearly' }
+            elseif ($r['FREQ'] -eq 'DAILY' -and $extra.Count -eq 0 -and -not $r['BYDAY'] -and $r['INTERVAL'] -match '^([2-9]|[1-9]\d{1,2})$') { $repeat = 'Interval'; $every = [int]$r['INTERVAL'] }
+            elseif (-not $simple -or @('DAILY', 'WEEKLY') -notcontains $r['FREQ']) { $skipped++; continue }
+            elseif ($r['FREQ'] -eq 'DAILY' -and $byDay.Count -eq 0) { $repeat = 'Daily' }
             else {
                 $repeat = 'Weekly'
                 $days = if ($byDay.Count) { $byDay } else { @([int]$when.When.DayOfWeek) }
@@ -2551,9 +3419,12 @@ function Import-IcsText([string]$text) {
         if ($known.Count -gt 0) { $skipped++; continue }
 
         $time = if ($when.HasTime) { $when.When.ToString('HH:mm') } else { '09:00' }
-        $remind = if (@(5, 10, 30) -contains $trigger) { $trigger } else { 0 }
+        $remind = if (@(5, 10, 30, 60, 1440) -contains $trigger) { $trigger } else { 0 }
         $desc = (ConvertFrom-IcsText ([string]$v['DESCRIPTION'])).Trim()
         $task = New-ImportedTask "ics:$uid" $title $desc $time $repeat $days $when.When.ToString('yyyy-MM-dd') $when.HasTime $remind
+        $task.Every = $every
+        Add-MissingFields $task
+        $task.Category = (ConvertFrom-IcsText (([string]$v['CATEGORIES'] -split '(?<!\\),')[0])).Trim()
         $script:Tasks = @($script:Tasks) + $task
         $added++
     }
@@ -2580,13 +3451,12 @@ function Export-IcsText {
     $lines = @('BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Lev-Good//DailyTasks//HE')
     foreach ($t in $script:Tasks) {
         $ts = Get-TimeSpanSafe $t.Time
-        if ($null -eq $ts) { continue }
+        if ($null -eq $ts -or $t.Repeat -eq 'Someday') { continue }
         $day = (Get-Date).Date
-        if ($t.Repeat -eq 'Once') {
-            if ($t.Completed.Count -gt 0) { continue }
-            $d = [datetime]::MinValue
-            if (-not [datetime]::TryParseExact([string]$t.Date, 'yyyy-MM-dd', $null, 'None', [ref]$d)) { continue }
-            $day = $d
+        if (@('Once', 'Monthly', 'Yearly', 'Interval') -contains $t.Repeat) {
+            if ($t.Repeat -eq 'Once' -and (Test-TaskDone $t)) { continue }
+            $day = Get-TaskDate $t
+            if ($null -eq $day) { continue }
         } elseif ($t.Repeat -eq 'Weekly') {
             if (@($t.Days).Count -eq 0) { continue }
             while (@($t.Days) -notcontains [int]$day.DayOfWeek) { $day = $day.AddDays(1) }
@@ -2599,7 +3469,14 @@ function Export-IcsText {
         $lines += 'SUMMARY:' + (ConvertTo-IcsText $t.Title)
         if ($t.Description) { $lines += 'DESCRIPTION:' + (ConvertTo-IcsText $t.Description) }
         if ($t.Repeat -eq 'Daily') { $lines += 'RRULE:FREQ=DAILY' }
+        if ($t.Repeat -eq 'Interval') { $lines += "RRULE:FREQ=DAILY;INTERVAL=$($t.Every)" }
+        # Calendars skip months without a 31st; "the last of 28-31" matches what the app does.
+        $last = ';BYMONTHDAY=' + ((28..31 | Where-Object { $_ -le $day.Day }) -join ',') + ';BYSETPOS=-1'
+        if ($t.Repeat -eq 'Monthly') { $lines += 'RRULE:FREQ=MONTHLY' + $(if ($day.Day -gt 28) { $last }) }
+        if ($t.Repeat -eq 'Yearly') { $lines += 'RRULE:FREQ=YEARLY' + $(if ($day.ToString('MMdd') -eq '0229') { ';BYMONTH=2' + $last }) }
         if ($t.Repeat -eq 'Weekly') { $lines += 'RRULE:FREQ=WEEKLY;BYDAY=' + ((@($t.Days) | ForEach-Object { $codes[$_] }) -join ',') }
+        foreach ($skip in @($t.Skipped | Where-Object { $_ })) { $lines += 'EXDATE:' + ([string]$skip -replace '-', '') + $ts.ToString("'T'hhmmss") }
+        if ($t.Category) { $lines += 'CATEGORIES:' + (ConvertTo-IcsText $t.Category) }
         if ($t.Notify) {
             $lines += 'BEGIN:VALARM', 'ACTION:DISPLAY', ('DESCRIPTION:' + (ConvertTo-IcsText $t.Title)), "TRIGGER:-PT$([int]$t.RemindBefore)M", 'END:VALARM'
         }
@@ -2662,7 +3539,8 @@ function Merge-TodoistTasks($remote) {
             $t.Date = $date
             if ($hasTime) { $t.Time = $when.ToString('HH:mm') }
             # Still open in Todoist, with nothing of ours waiting to be sent: it was reopened there.
-            if ($t.Completed.ContainsKey($today) -and $date -le $today) { $t.Completed.Remove($today) }
+            if ($t.Repeat -eq 'Once') { if (Test-TaskDone $t) { $t.Completed = @{} } }
+            elseif ($t.Completed.ContainsKey($today) -and $date -le $today) { $t.Completed.Remove($today) }
             if ($moved) { Reset-TaskNotificationState $t.Id }
         }
         $t | Add-Member -NotePropertyName IsRecurring -NotePropertyValue ([bool]$r.due.is_recurring) -Force
@@ -2671,7 +3549,7 @@ function Merge-TodoistTasks($remote) {
     $script:Tasks = @($script:Tasks | Where-Object {
         if ([string]$_.ExternalId -notlike 'todoist:*') { return $true }
         $id = ([string]$_.ExternalId).Substring(8)
-        return $seen.ContainsKey($id) -or $pending -contains $id -or $_.Completed.ContainsKey($today)
+        return $seen.ContainsKey($id) -or $pending -contains $id -or @($_.Completed.Keys | Where-Object { [string]::CompareOrdinal([string]$_, $today) -ge 0 }).Count -gt 0
     })
 }
 
@@ -2833,6 +3711,8 @@ function Initialize-Integrations {
             [void](Show-MessageDialog 'לא ניתן לקרוא את הקובץ.' 'ייבוא מיומן')
         }
     })
+    $p.FindName('WeekBtn').Add_Click({ $script:SettingsPopup.IsOpen = $false; Show-WeekDialog })
+    $p.FindName('RestoreBtn').Add_Click({ $script:SettingsPopup.IsOpen = $false; Show-BackupMenu })
     $p.FindName('IcsExportBtn').Add_Click({
         $script:SettingsPopup.IsOpen = $false
         $dlg = New-Object Microsoft.Win32.SaveFileDialog
@@ -3199,8 +4079,9 @@ $script:MainXaml = @'
           </Border>
           <TextBlock Text="משימות יומיות" FontSize="18" FontWeight="Bold" Foreground="@TEXT@" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
         </StackPanel>
-        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+        <StackPanel x:Name="HeaderBtns" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
           <Button x:Name="SearchToggleBtn" Content="&#xE721;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="14" Style="{StaticResource IconBtnStyle}" ToolTip="חיפוש במשימות (Ctrl+F)"/>
+          <Button x:Name="MonthBtn" Content="&#xE787;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="13" Style="{StaticResource IconBtnStyle}" ToolTip="לוח חודשי"/>
           <Button x:Name="PinBtn" Content="&#xE718;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="13" Style="{StaticResource IconBtnStyle}"/>
           <Button x:Name="MinBtn" Content="&#xE921;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="12" Style="{StaticResource IconBtnStyle}" ToolTip="מזעור"/>
           <Button x:Name="CloseBtn" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" Width="32" Height="32" FontSize="12" Style="{StaticResource IconBtnStyle}" ToolTip="סגירה למגש"/>
@@ -3231,7 +4112,7 @@ $script:MainXaml = @'
         </Grid>
       </Border>
 
-      <Border Grid.Row="2" Margin="16,0,16,10" CornerRadius="13" Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" Padding="6">
+      <Border x:Name="QuickArea" Grid.Row="2" Margin="16,0,16,10" CornerRadius="13" Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" Padding="6">
         <Grid>
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*"/>
@@ -3254,14 +4135,16 @@ $script:MainXaml = @'
       </Border>
 
       <StackPanel Grid.Row="3" Margin="16,0,16,8">
-        <Border Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="11" Padding="3">
-          <UniformGrid Columns="4">
-            <Button x:Name="FiltToday" Content="היום" Style="{StaticResource FilterStyle}"/>
-            <Button x:Name="FiltTomorrow" Content="מחר" Style="{StaticResource FilterStyle}"/>
-            <Button x:Name="FiltWeek" Content="השבוע" Style="{StaticResource FilterStyle}"/>
-            <Button x:Name="FiltAll" Content="הכל" Style="{StaticResource FilterStyle}"/>
+        <Border x:Name="FilterBar" Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="11" Padding="3">
+          <UniformGrid Columns="5">
+            <Button x:Name="FiltToday" Content="היום" Style="{StaticResource FilterStyle}" Padding="2,6"/>
+            <Button x:Name="FiltTomorrow" Content="מחר" Style="{StaticResource FilterStyle}" Padding="2,6"/>
+            <Button x:Name="FiltWeek" Content="השבוע" Style="{StaticResource FilterStyle}" Padding="2,6"/>
+            <Button x:Name="FiltAll" Content="הכל" Style="{StaticResource FilterStyle}" Padding="2,6"/>
+            <Button x:Name="FiltSomeday" Content="מתישהו" Style="{StaticResource FilterStyle}" Padding="2,6" ToolTip="משימות בלי תאריך"/>
           </UniformGrid>
         </Border>
+        <Button x:Name="CatBtn" Visibility="Collapsed" HorizontalAlignment="Left" Margin="0,6,0,0" FontSize="12.5" Style="{StaticResource IconBtnStyle}" ToolTip="סינון לפי קטגוריה"/>
         <TextBlock x:Name="FilterSummary" Visibility="Collapsed"/>
         <Grid x:Name="SearchWrap" Margin="0,8,0,0" Visibility="Collapsed">
           <TextBox x:Name="SearchBox" Margin="34,0,0,0" FontSize="13" Padding="10,7" BorderBrush="@BORDER@" VerticalContentAlignment="Center" FlowDirection="RightToLeft"/>
@@ -3332,7 +4215,27 @@ $script:MainXaml = @'
                           </Style>
                         </TextBlock.Style>
                       </TextBlock>
+                      <StackPanel Orientation="Horizontal" Visibility="{Binding TagVisibility}">
+                        <TextBlock Text="{Binding ImportantText}" FontSize="12" FontWeight="Bold" Foreground="@LATE@"/>
+                        <TextBlock Text="{Binding CatText}" FontSize="12" FontWeight="SemiBold" Foreground="{Binding CatBrush}"/>
+                      </StackPanel>
                       <TextBlock Text="{Binding SubText}" FontSize="12.5" Foreground="{Binding SubBrush}" TextWrapping="Wrap"/>
+                      <ItemsControl ItemsSource="{Binding Links}" Focusable="False">
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate>
+                            <Button Content="{Binding Text}" ToolTip="{Binding Url}" Style="{StaticResource IconBtnStyle}" Foreground="@ACCENT@" FontSize="12.5" Padding="4,2" Margin="-4,1,0,0" HorizontalAlignment="Left"/>
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                      <ItemsControl ItemsSource="{Binding Steps}" Focusable="False">
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate>
+                            <CheckBox IsChecked="{Binding IsDone, Mode=OneWay}" Margin="0,5,0,0">
+                              <TextBlock Text="{Binding Text}" FontSize="13" MaxWidth="150" TextWrapping="Wrap"/>
+                            </CheckBox>
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
                     </StackPanel>
                     <TextBlock Grid.Column="2" Text="{Binding TimeDisplay}" FlowDirection="LeftToRight" FontSize="14" FontWeight="Bold" Foreground="{Binding TimeBrush}" VerticalAlignment="Center" Margin="10,0,6,0"/>
                     <Button x:Name="MoreBtn" Grid.Column="3" Content="&#xE712;" FontFamily="Segoe MDL2 Assets" Width="28" Height="28" FontSize="14" Padding="0" Style="{StaticResource IconBtnStyle}" ToolTip="עריכה ומחיקה"/>
@@ -3342,6 +4245,12 @@ $script:MainXaml = @'
             </DataTemplate>
           </ListBox.ItemTemplate>
         </ListBox>
+        <Border x:Name="UndoBar" Visibility="Collapsed" Panel.ZIndex="5" VerticalAlignment="Bottom" CornerRadius="10" Background="@TEXT@" Padding="14,6,6,6">
+          <DockPanel>
+            <Button x:Name="UndoBtn" DockPanel.Dock="Right" Content="ביטול" FontSize="13" Padding="14,6" Style="{StaticResource PrimaryBtnStyle}"/>
+            <TextBlock x:Name="UndoText" Foreground="@CARD@" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+          </DockPanel>
+        </Border>
         <StackPanel x:Name="EmptyMsg" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center">
           <TextBlock Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="46" Foreground="@GHOST@" HorizontalAlignment="Center"/>
           <TextBlock Text="אין כאן משימות" FontSize="17" FontWeight="SemiBold" Foreground="@MUT@" HorizontalAlignment="Center" Margin="0,8,0,0"/>
@@ -3354,15 +4263,20 @@ $script:MainXaml = @'
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*"/>
             <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
           <TextBlock x:Name="TrayHint" Text="פועלת ברקע במגש המערכת" FontSize="11" Foreground="@MUT@" TextWrapping="Wrap" VerticalAlignment="Center"/>
-          <ToggleButton x:Name="SettingsBtn" Grid.Column="1" Content="&#xE713;" FontFamily="Segoe MDL2 Assets" Width="34" Height="30" Margin="8,0,0,0" FontSize="15" Padding="0" Background="@CARD@" Foreground="@TEXT2@" BorderThickness="0" Cursor="Hand" Style="{StaticResource ToggleBtnStyle}" ToolTip="הגדרות"/>
-          <Popup x:Name="SettingsPopup" Grid.ColumnSpan="2" Placement="Bottom" AllowsTransparency="True" StaysOpen="False" IsOpen="False">
+          <Button x:Name="GuideBtn" Grid.Column="1" Content="מדריך" FontSize="12.5" FontWeight="SemiBold" Foreground="@ACCENT@" Padding="10,6" Margin="8,0,0,0" Style="{StaticResource IconBtnStyle}" ToolTip="הסבר ודוגמאות בתוך התוכנה"/>
+          <ToggleButton x:Name="SettingsBtn" Grid.Column="2" Content="&#xE713;" FontFamily="Segoe MDL2 Assets" Width="34" Height="30" Margin="8,0,0,0" FontSize="15" Padding="0" Background="@CARD@" Foreground="@TEXT2@" BorderThickness="0" Cursor="Hand" Style="{StaticResource ToggleBtnStyle}" ToolTip="הגדרות"/>
+          <Popup x:Name="SettingsPopup" Grid.ColumnSpan="3" Placement="Bottom" AllowsTransparency="True" StaysOpen="False" IsOpen="False">
             <Border Background="@CARD@" CornerRadius="12" BorderBrush="@BORDER@" BorderThickness="1" Padding="16,12" MinWidth="250" Margin="0,6,0,0">
+              <ScrollViewer x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto">
               <StackPanel>
                 <CheckBox x:Name="AutoStartCheck" Content="הפעלה עם ווינדוס" FontSize="12" Foreground="@TEXT2@" Margin="0,4,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
                 <CheckBox x:Name="StartMinCheck" Content="התחל ממוזער למגש" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
                 <CheckBox x:Name="FullscreenToastsCheck" Content="הצג הודעות גם במסך מלא" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
+                <CheckBox x:Name="HotkeyCheck" Content="הוספה מהירה מכל מקום (Ctrl+Alt+רווח)" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
+                <CheckBox x:Name="MorningCheck" Content="סיכום בוקר ב-08:00" FontSize="12" Foreground="@TEXT2@" Margin="0,6,0,0" HorizontalAlignment="Right" FlowDirection="RightToLeft" HorizontalContentAlignment="Right"/>
                 <TextBlock Text="צליל ההתראה" FontSize="11.5" Margin="0,12,0,4" HorizontalAlignment="Right" FontWeight="SemiBold" Foreground="@MUT@"/>
                 <Grid>
                   <Grid.ColumnDefinitions>
@@ -3388,10 +4302,20 @@ $script:MainXaml = @'
                   <Button x:Name="ThemeLightBtn" Content="בהיר" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}"/>
                   <Button x:Name="ThemeDarkBtn" Content="כהה" Padding="10,5" Style="{StaticResource FilterStyle}"/>
                 </StackPanel>
+                <TextBlock Text="גודל תצוגה" FontSize="11.5" Margin="0,12,0,4" HorizontalAlignment="Right" FontWeight="SemiBold" Foreground="@MUT@"/>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                  <Button x:Name="Scale100Btn" Content="רגיל" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}"/>
+                  <Button x:Name="Scale115Btn" Content="גדול" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}"/>
+                  <Button x:Name="Scale130Btn" Content="גדול מאוד" Padding="10,5" Style="{StaticResource FilterStyle}"/>
+                </StackPanel>
                 <TextBlock Text="יומן ושירותים" FontSize="11.5" Margin="0,12,0,4" HorizontalAlignment="Right" FontWeight="SemiBold" Foreground="@MUT@"/>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                   <Button x:Name="IcsImportBtn" Content="ייבוא מיומן" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}" ToolTip="ייבוא קובץ ICS"/>
                   <Button x:Name="IcsExportBtn" Content="ייצוא ליומן" Padding="10,5" Style="{StaticResource FilterStyle}" ToolTip="שמירה כקובץ ICS"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
+                  <Button x:Name="WeekBtn" Content="סיכום שבועי" Padding="10,5" Margin="0,0,4,0" Style="{StaticResource FilterStyle}"/>
+                  <Button x:Name="RestoreBtn" Content="שחזור מגיבוי" Padding="10,5" Style="{StaticResource FilterStyle}" ToolTip="גיבוי נשמר פעם ביום, לשבעת הימים האחרונים"/>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
                   <Button x:Name="TodoistBtn" Content="חיבור ל-Todoist" Padding="10,5" Style="{StaticResource FilterStyle}"/>
@@ -3402,10 +4326,33 @@ $script:MainXaml = @'
                   <Run Text="נוצר על ידי "/><Hyperlink x:Name="CreditSiteLink" Foreground="@ACCENT@" Cursor="Hand">לב טוב דיגיטל</Hyperlink>
                 </TextBlock>
               </StackPanel>
+              </ScrollViewer>
             </Border>
           </Popup>
         </Grid>
       </Border>
+
+      <!-- The guide. The shade has a real hole, so the control under it can be used. -->
+      <Grid x:Name="TourLayer" Grid.RowSpan="6" Visibility="Collapsed">
+        <Path x:Name="TourShade" Fill="#A6000000"/>
+        <Border x:Name="TourRing" HorizontalAlignment="Left" VerticalAlignment="Top" BorderBrush="@ACCENT@" BorderThickness="2" CornerRadius="12" IsHitTestVisible="False"/>
+        <Border x:Name="TourCard" Width="316" HorizontalAlignment="Center" VerticalAlignment="Top" Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="14" Padding="16,12,16,14" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+          <StackPanel>
+            <DockPanel>
+              <Button x:Name="TourCloseBtn" DockPanel.Dock="Right" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" Width="28" Height="28" FontSize="11" Style="{StaticResource IconBtnStyle}" ToolTip="יציאה מהמדריך (Esc)"/>
+              <TextBlock x:Name="TourTitle" FontSize="16" FontWeight="Bold" Foreground="@TEXT@" VerticalAlignment="Center" TextWrapping="Wrap"/>
+            </DockPanel>
+            <TextBlock x:Name="TourText" FontSize="13.5" LineHeight="20" Foreground="@TEXT2@" TextWrapping="Wrap" Margin="0,4,0,0"/>
+            <StackPanel x:Name="TourTries" Margin="0,4,0,0"/>
+            <TextBlock x:Name="TourDone" FontSize="13" FontWeight="SemiBold" Foreground="@ACCENT@" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
+            <DockPanel Margin="0,12,0,0" LastChildFill="False">
+              <TextBlock x:Name="TourCount" Foreground="@MUT@" FontSize="12" VerticalAlignment="Center"/>
+              <Button x:Name="TourNextBtn" DockPanel.Dock="Right" Content="הבא" FontSize="13" Padding="20,7" Style="{StaticResource PrimaryBtnStyle}"/>
+              <Button x:Name="TourPrevBtn" DockPanel.Dock="Right" Content="הקודם" FontSize="13" Padding="12,7" Margin="0,0,6,0" Style="{StaticResource IconBtnStyle}"/>
+            </DockPanel>
+          </StackPanel>
+        </Border>
+      </Grid>
 
       <Grid x:Name="DlgOverlay" Grid.RowSpan="6" Visibility="Collapsed" Background="Transparent">
         <Border Background="#66000000"/>
@@ -3489,9 +4436,296 @@ function New-WinIcon {
     } catch { return $null }
 }
 
+# ---------------------------------------------------------------------------
+# The guide: a tour over the real window, in which every example can be tried
+# ---------------------------------------------------------------------------
+
+# Target: the control to light up. Examples: texts typed into the quick box on click.
+# Try: a button, as label and action. Enter: runs when the step opens. Done: whether
+# the user did it, and DoneText is then shown.
+$script:TourSteps = @(
+    @{
+        Title = 'ברוכים הבאים'
+        Text = "נעבור יחד על התוכנה בכמה צעדים קצרים.`nהאזור המואר פעיל באמת: אפשר ללחוץ עליו ולנסות תוך כדי. משימות הדוגמה יימחקו בסיום, ומשימות שתכתבו בעצמכם יישארו."
+    }
+    @{
+        Title = 'הוספת משימה'
+        Text = 'כותבים משימה במילים רגילות ולוחצים Enter. התוכנה מבינה לבד את היום ואת השעה. לחצו על הדוגמה ואז על Enter:'
+        Target = { $script:QuickArea }
+        Examples = @('לשתות מים כל יום 21:00')
+        Done = { Test-TourAdded }
+        DoneText = 'מצוין! המשימה נוספה לרשימה.'
+    }
+    @{
+        Title = 'עוד דרכים לכתוב'
+        Text = 'סולמית מוסיפה קטגוריה, סימן קריאה מסמן משימה חשובה, והמילה "מתישהו" שומרת בלי תאריך. בלי שעה, נקבע 09:00. נסו אחת מהן:'
+        Target = { $script:QuickArea }
+        Examples = @('להגיש דוח מחר 10:00 #עבודה !', 'שיעור כל יום שני 20:00', 'לסדר ארון מתישהו')
+        Done = { Test-TourAdded }
+        DoneText = 'נוספה. היא מופיעה בלשונית שמתאימה לתאריך שלה.'
+    }
+    @{
+        Title = 'סימון שבוצע'
+        Text = 'לחצו על העיגול שליד המשימה. לחיצה נוספת מבטלת את הסימון. משימה חוזרת תופיע שוב במועד הבא. כדי לשנות את הסדר, גוררים את המשימה.'
+        Target = { Get-TourTaskCard }
+        Enter = { Open-TourTask }
+        Done = { @($script:Tasks | Where-Object { $_.Practice -and (Test-TaskDone $_) }).Count -gt 0 }
+        DoneText = 'כל הכבוד! הטבעת למעלה מראה כמה הושלם היום.'
+    }
+    @{
+        Title = 'עריכה, דילוג ומחיקה'
+        Text = "לחצו על שלוש הנקודות שבצד המשימה:`n• עריכה: שינוי כל הפרטים`n• לא היום: דילוג על היום במשימה חוזרת, בלי לשבור את הרצף`n• מחיקה: אפשר לבטל אותה במשך 8 שניות"
+        Target = { Get-TourTaskCard }
+        Enter = { Open-TourTask }
+    }
+    @{
+        Title = 'משימה עם כל הפרטים'
+        Text = "כפתור הפלוס פותח חלון מלא: חזרה שבועית, חודשית או כל כמה ימים, תזכורת מראש, הערות וקישורים, קטגוריה ותתי-משימות.`nלדוגמה: משימה בשם ""קניות"", ובתתי-המשימות חלב, לחם וביצים, כל אחד בשורה."
+        Target = { $script:AddBtn }
+    }
+    @{
+        Title = 'מה רואים ברשימה'
+        Text = 'הלשוניות בוחרות אילו ימים להציג. "מתישהו" מרכזת משימות בלי תאריך. משימה חד-פעמית שלא בוצעה נשארת ב"היום" תחת "באיחור". נסו לעבור ביניהן.'
+        Target = { $script:FilterBar }
+    }
+    @{
+        Title = 'לוח חודשי'
+        Text = 'הכפתור הזה פותח לוח של כל החודש. המספר מתחת ליום אומר כמה משימות יש בו, ולחיצה על היום מציגה אותן.'
+        Target = { $script:MonthBtn }
+    }
+    @{
+        Title = 'הכפתורים למעלה'
+        Text = "מימין לשמאל: חיפוש (Ctrl+F), לוח חודשי, נעיצה שמשאירה את החלון מעל כל התוכנות, מזעור וסגירה.`nגם אחרי הסגירה התוכנה ממשיכה לפעול ולהזכיר. פותחים אותה מחדש מהסמל שליד השעון."
+        Target = { $script:HeaderBtns }
+    }
+    @{
+        Title = 'התראות'
+        Text = 'בשעה של המשימה קופץ חלון קטן בפינת המסך. אפשר לסמן ממנו שבוצע, או לדחות: לכמה דקות, לשעה או למחר בבוקר. משימה חשובה תזכיר שוב כל 10 דקות.'
+        Try = @('הראו לי התראה לדוגמה', { Show-TourToast })
+    }
+    @{
+        Title = 'הוספה מכל מקום'
+        Text = 'גם כשעובדים בתוכנה אחרת, לחיצה על מקש הרווח יחד עם Ctrl ו-Alt פותחת שורת הוספה. כותבים משימה, לוחצים Enter וממשיכים לעבוד. Esc סוגר. אפשר לכבות את הקיצור בהגדרות.'
+        Try = @('פתחו לי את השורה', { Show-QuickWindow })
+    }
+    @{
+        Title = 'הגדרות'
+        Text = "כאן בוחרים צליל ועוצמה, ערכת צבעים, גודל תצוגה, סיכום בוקר והפעלה עם ווינדוס.`nכאן גם נמצאים הסיכום השבועי, שחזור מגיבוי, ייבוא וייצוא ליומן והחיבור ל-Todoist."
+        Target = { $script:SettingsBtn }
+    }
+    @{
+        Title = 'זהו, מוכנים!'
+        Text = 'אפשר לחזור למדריך בכל רגע מהכפתור המואר, ולבחור רק את הנושא שמעניין אתכם. בהצלחה!'
+        Target = { $script:GuideBtn }
+    }
+)
+
+function Show-GuideMenu {
+    $entries = @(, @('הסיור המלא', 0))
+    for ($i = 1; $i -lt $script:TourSteps.Count - 1; $i++) { $entries += , @($script:TourSteps[$i].Title, $i) }
+    Show-Menu $script:GuideBtn $entries { Start-Tour ([int]$this.Tag) }
+}
+
+function Start-Tour([int]$step) {
+    $script:SettingsPopup.IsOpen = $false
+    $script:SearchWrap.Visibility = 'Collapsed'
+    $script:SearchBox.Text = ''
+    $script:CatFilter = ''
+    $script:TourLayer.Visibility = 'Visible'
+    if ($null -eq $script:TourTimer) {
+        # Follows the lit control when the list changes, scrolls or is resized.
+        $script:TourTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:TourTimer.Interval = [TimeSpan]::FromMilliseconds(200)
+        $script:TourTimer.Add_Tick({ try { Update-Tour } catch { Write-Log ('Tour: ' + $_.Exception.Message); Stop-Tour } })
+    }
+    $script:TourTimer.Start()
+    Show-TourStep $step
+}
+
+function Stop-Tour {
+    if ($script:TourStep -lt 0) { return }
+    $script:TourStep = -1
+    $script:TourTimer.Stop()
+    $script:TourLayer.Visibility = 'Collapsed'
+    if (Test-TourExample $script:QuickBox.Text) { $script:QuickBox.Clear() }
+    Remove-PracticeTasks
+    Refresh-List
+}
+
+function Show-TourStep([int]$index) {
+    if ($index -ge $script:TourSteps.Count) { Stop-Tour; return }
+    $script:TourStep = [math]::Max(0, $index)
+    $step = $script:TourSteps[$script:TourStep]
+    if (Test-TourExample $script:QuickBox.Text) { $script:QuickBox.Clear() }
+    $script:TourKnown = @($script:Tasks | ForEach-Object { $_.Id })
+    $script:TourTitle.Text = $step.Title
+    $script:TourText.Text = $step.Text
+    $script:TourDone.Visibility = 'Collapsed'
+    $script:TourCount.Text = "$($script:TourStep + 1) מתוך $($script:TourSteps.Count)"
+    $script:TourPrevBtn.Visibility = if ($script:TourStep -eq 0) { 'Collapsed' } else { 'Visible' }
+    $script:TourNextBtn.Content = if ($script:TourStep -eq 0) { 'מתחילים' } elseif ($script:TourStep -eq $script:TourSteps.Count - 1) { 'סיום' } else { 'הבא' }
+    $script:TourTries.Children.Clear()
+    foreach ($text in @($step.Examples | Where-Object { $_ })) {
+        Add-TourButton $text $text { $script:QuickBox.Text = [string]$this.Tag; $script:QuickBox.CaretIndex = $script:QuickBox.Text.Length; [void]$script:QuickBox.Focus() }
+    }
+    if ($step.Try) { Add-TourButton $step.Try[0] '' $step.Try[1] }
+    if ($step.Enter) { & $step.Enter }
+    $script:TourAt = $null
+    $script:Window.UpdateLayout()
+    Update-Tour
+    [void]$script:TourNextBtn.Focus()
+}
+
+function Add-TourButton([string]$label, $tag, [scriptblock]$onClick) {
+    $text = New-Object System.Windows.Controls.TextBlock
+    $text.Text = $label
+    $text.TextWrapping = 'Wrap'
+    $b = New-Object System.Windows.Controls.Button
+    $b.Content = $text
+    $b.Tag = $tag
+    $b.FontSize = 13
+    $b.Padding = New-Object System.Windows.Thickness(12, 6, 12, 6)
+    $b.Margin = New-Object System.Windows.Thickness(0, 6, 0, 0)
+    $b.HorizontalAlignment = 'Left'
+    $b.Style = $script:Window.FindResource('FilterStyle')
+    $b.SetResourceReference([System.Windows.Controls.Control]::BackgroundProperty, 'T_TINT')
+    $b.SetResourceReference([System.Windows.Controls.Control]::ForegroundProperty, 'T_ACCENT')
+    $b.Add_Click($onClick)
+    $script:TourTries.Children.Add($b) > $null
+}
+
+# Moves the hole and the card to the lit control. Does nothing when nothing moved.
+function Update-Tour {
+    if ($script:TourStep -lt 0) { return }
+    $step = $script:TourSteps[$script:TourStep]
+    if ($step.Done -and $script:TourDone.Visibility -ne 'Visible' -and (& $step.Done)) {
+        $script:TourDone.Text = $step.DoneText
+        $script:TourDone.Visibility = 'Visible'
+        $script:TourAt = $null
+    }
+    $layer = $script:TourLayer
+    $width = $layer.ActualWidth
+    $height = $layer.ActualHeight
+    if ($width -le 0) { return }
+    $hole = [System.Windows.Rect]::Empty
+    $el = if ($script:UndoBar.Visibility -eq 'Visible') { $script:UndoBar } elseif ($step.Target) { & $step.Target } else { $null }
+    if ($null -ne $el -and $el.IsVisible) {
+        $hole = $el.TransformToVisual($layer).TransformBounds((New-Object System.Windows.Rect($el.RenderSize)))
+        $hole.Inflate(4, 4)
+        if ($script:TaskList.IsAncestorOf($el)) {
+            # A card that is partly scrolled away is lit only where it shows.
+            $hole.Intersect($script:TaskList.TransformToVisual($layer).TransformBounds((New-Object System.Windows.Rect($script:TaskList.RenderSize))))
+        }
+    }
+    $at = "$hole|$width|$height"
+    if ($at -eq $script:TourAt) { return }
+    $script:TourAt = $at
+
+    $all = New-Object System.Windows.Media.RectangleGeometry((New-Object System.Windows.Rect(0, 0, $width, $height)))
+    $card = $script:TourCard
+    $card.Margin = New-Object System.Windows.Thickness(0)
+    $card.Measure((New-Object System.Windows.Size($width, [double]::PositiveInfinity)))
+    $cardHeight = $card.DesiredSize.Height
+    if ($hole.IsEmpty) {
+        $script:TourShade.Data = $all
+        $script:TourRing.Visibility = 'Collapsed'
+        $top = ($height - $cardHeight) / 2
+    } else {
+        $cut = New-Object System.Windows.Media.RectangleGeometry($hole, 12, 12)
+        $script:TourShade.Data = New-Object System.Windows.Media.CombinedGeometry([System.Windows.Media.GeometryCombineMode]::Exclude, $all, $cut)
+        $script:TourRing.Visibility = 'Visible'
+        $script:TourRing.Width = $hole.Width
+        $script:TourRing.Height = $hole.Height
+        $script:TourRing.Margin = New-Object System.Windows.Thickness($hole.X, $hole.Y, 0, 0)
+        $top = $hole.Bottom + 10
+        if ($top + $cardHeight -gt $height - 8) { $top = $hole.Top - 10 - $cardHeight }
+        # No room on either side: keep to the edge that hides less of the control.
+        if ($top -lt 8) { $top = if ($hole.Top + $hole.Bottom -gt $height) { 8 } else { $height - $cardHeight - 8 } }
+    }
+    $card.Margin = New-Object System.Windows.Thickness(0, [math]::Max(0, $top), 0, 0)
+}
+
+function Test-TourExample([string]$text) {
+    foreach ($step in $script:TourSteps) { if (@($step.Examples) -contains $text -and $text) { return $true } }
+    return $false
+}
+
+function Test-TourAdded {
+    return @($script:Tasks | Where-Object { $script:TourKnown -notcontains $_.Id }).Count -gt 0
+}
+
+function Get-TourTaskCard {
+    $view = @($script:TaskList.ItemsSource | Where-Object { $_ -and $_.Practice }) | Select-Object -First 1
+    if ($null -eq $view) { return $null }
+    $item = $script:TaskList.ItemContainerGenerator.ContainerFromItem($view)
+    if ($null -eq $item -or [System.Windows.Media.VisualTreeHelper]::GetChildrenCount($item) -eq 0) { return $null }
+    $presenter = [System.Windows.Media.VisualTreeHelper]::GetChild($item, 0)
+    if ([System.Windows.Media.VisualTreeHelper]::GetChildrenCount($presenter) -eq 0) { return $null }
+    return [System.Windows.Media.VisualTreeHelper]::GetChild($presenter, 0).Children[1]
+}
+
+# The steps about a task card work on a practice task, never on a real one.
+function Open-TourTask {
+    $script:FiltToday.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+    if ($null -eq (@($script:TaskList.ItemsSource | Where-Object { $_ -and $_.Practice }) | Select-Object -First 1)) {
+        Add-TaskFromText $script:TourSteps[1].Examples[0]
+    }
+    $view = @($script:TaskList.ItemsSource | Where-Object { $_ -and $_.Practice }) | Select-Object -First 1
+    if ($null -ne $view) { $script:TaskList.ScrollIntoView($view) }
+}
+
+function Show-TourToast {
+    Open-TourTask
+    $t = @($script:Tasks | Where-Object { $_.Practice -and (Test-TodayTask $_) }) | Select-Object -First 1
+    if ($null -eq $t) { return }
+    foreach ($win in @($script:OpenToasts)) { if ($null -ne $win.Tag -and @($win.Tag.TaskIds) -contains $t.Id) { return } }
+    if (Test-TaskDone $t) { Mark-TaskDone $t.Id $false }
+    Show-Notifications @($t)
+}
+
+function Remove-PracticeTasks {
+    # A practice task that the user renamed has become a real one.
+    $titles = @(foreach ($step in $script:TourSteps) { foreach ($text in @($step.Examples | Where-Object { $_ })) { (ConvertFrom-QuickText $text).Title } })
+    $gone = @($script:Tasks | Where-Object { $_.Practice -and $titles -contains $_.Title } | ForEach-Object { [string]$_.Id })
+    if ($null -ne $script:Undo -and $script:Undo.Task.Practice) { Hide-UndoBar }
+    if ($gone.Count -eq 0) { return }
+    foreach ($win in @($script:OpenToasts)) {
+        if (@($win.Tag.TaskIds | Where-Object { $gone -contains $_ }).Count -gt 0) { Close-Toast $win }
+    }
+    foreach ($id in $gone) { if ($script:Snoozed.ContainsKey($id)) { $script:Snoozed.Remove($id) } }
+    $script:Tasks = @($script:Tasks | Where-Object { $gone -notcontains [string]$_.Id })
+    Save-Tasks
+    Save-Settings
+}
+
+# Enlarges the whole window, not only the text, so nothing is cut off.
+function Set-Scale([int]$percent) {
+    $win = $script:Window
+    $area = Get-WorkArea ([System.Windows.Forms.Screen]::PrimaryScreen)
+    $k = $percent / 100.0
+    $old = $win.Content.LayoutTransform.Value.M11
+    $win.Content.LayoutTransform = New-Object System.Windows.Media.ScaleTransform($k, $k)
+    $script:SettingsPopup.Child.LayoutTransform = New-Object System.Windows.Media.ScaleTransform($k, $k)
+    $script:SettingsScroll.MaxHeight = [math]::Max(200, $area.Height / $k - 60)
+    $bottom = $win.Top + $win.Height
+    # Computed first: raising the minimum already resizes the window.
+    $minW = 340 * $k
+    $minH = [math]::Min(500 * $k, $area.Height)
+    $w = [math]::Max($minW, $win.Width / $old * $k)
+    $h = [math]::Max($minH, [math]::Min($win.Height / $old * $k, $area.Height))
+    $win.MinWidth = $minW
+    $win.MinHeight = $minH
+    $win.Width = $w
+    $win.Height = $h
+    # It grows upwards, away from the taskbar.
+    $win.Top = [math]::Max($area.Top, $bottom - $win.Height)
+    $script:UiScale = $percent
+}
+
 function Show-MainWindow {
     if ($script:Window.WindowState -eq 'Minimized') { $script:Window.WindowState = 'Normal' }
     $script:Window.Show()
+    Refresh-List
     $script:Window.Activate()
 }
 
@@ -3505,7 +4739,7 @@ function New-TrayIcon {
     $openItem = New-Object System.Windows.Forms.ToolStripMenuItem('פתיחת התוכנה')
     $openItem.Add_Click({ Show-MainWindow })
     $updateItem = New-Object System.Windows.Forms.ToolStripMenuItem('בדיקת עדכונים')
-    $updateItem.Add_Click({ Start-UpdateCheck -Manual })
+    $updateItem.Add_Click({ Show-MainWindow; Start-UpdateCheck -Manual })
     $menu.Items.Add($updateItem) > $null
     $exitItem = New-Object System.Windows.Forms.ToolStripMenuItem('יציאה')
     $exitItem.Add_Click({ Exit-App })
@@ -3520,8 +4754,10 @@ function New-TrayIcon {
 function Exit-App {
     if ($script:Exiting) { return }
     $script:Exiting = $true
+    try { Stop-Tour } catch {}
     try { Save-Tasks } catch {}
     try { Save-Settings } catch {}
+    try { if ($null -ne $script:Hotkey) { $script:Hotkey.Unregister() } } catch {}
     try { $script:Tray.Visible = $false; $script:Tray.Dispose() } catch {}
     try {
         if ($null -ne $script:Window -and $script:Window.IsLoaded) {
@@ -3540,12 +4776,12 @@ function Init-App {
         if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue }
     } catch {}
     Ensure-AutoStartArgs
+    $script:App = [System.Windows.Application]::New()
     Apply-Theme
     New-SharedStyles
     Ensure-SoundFile
     Ensure-SuccessSound
     Ensure-AllSounds
-    $script:App = [System.Windows.Application]::New()
     $script:App.ShutdownMode = 'OnExplicitShutdown'
     $script:App.Add_Exit({ Save-Tasks })
     # An error inside the UI must be logged, never swallowed - but a cosmetic glitch
@@ -3563,7 +4799,7 @@ function Init-App {
         $e.Handled = $true
     })
 
-    $xamlBytes = [System.Text.Encoding]::UTF8.GetBytes($script:ResolvedMainXaml)
+    $xamlBytes = [System.Text.Encoding]::UTF8.GetBytes((Resolve-ThemeXaml $script:MainXaml))
     $xamlStream = New-Object System.IO.MemoryStream
     $xamlStream.Write($xamlBytes, 0, $xamlBytes.Length)
     $xamlStream.Position = 0
@@ -3580,8 +4816,19 @@ function Init-App {
     $script:FiltTomorrow = $win.FindName('FiltTomorrow')
     $script:FiltWeek = $win.FindName('FiltWeek')
     $script:FiltAll = $win.FindName('FiltAll')
+    $script:FiltSomeday = $win.FindName('FiltSomeday')
+    $script:CatBtn = $win.FindName('CatBtn')
+    $script:CatBtn.Add_Click({
+        $entries = @(, @('הכל', ''))
+        foreach ($c in @(Get-Categories)) { $entries += , @($c, $c) }
+        Show-Menu $script:CatBtn $entries { $script:CatFilter = [string]$this.Tag; Refresh-List }
+    })
+    $win.FindName('MonthBtn').Add_Click({ Show-MonthDialog })
     $script:TaskList = $win.FindName('TaskList')
     $script:EmptyMsg = $win.FindName('EmptyMsg')
+    $script:UndoBar = $win.FindName('UndoBar')
+    $script:UndoText = $win.FindName('UndoText')
+    $win.FindName('UndoBtn').Add_Click({ Undo-Remove })
     $script:HeroText = $win.FindName('HeroText')
     $script:HeroBar = $win.FindName('HeroBar')
     $script:HeroPct = $win.FindName('HeroPct')
@@ -3600,6 +4847,13 @@ function Init-App {
     $script:SoundBtn = $script:SettingsPopup.FindName('SoundBtn')
     $minBtn = $win.FindName('MinBtn')
     $script:PinBtn = $win.FindName('PinBtn')
+    foreach ($n in 'HeaderBtns', 'QuickArea', 'FilterBar', 'MonthBtn', 'GuideBtn', 'TourLayer', 'TourShade', 'TourRing', 'TourCard', 'TourTitle', 'TourText', 'TourTries', 'TourDone', 'TourCount', 'TourNextBtn', 'TourPrevBtn', 'TourCloseBtn') {
+        Set-Variable -Name $n -Value $win.FindName($n) -Scope Script
+    }
+    $script:GuideBtn.Add_Click({ Show-GuideMenu })
+    $script:TourNextBtn.Add_Click({ Show-TourStep ($script:TourStep + 1) })
+    $script:TourPrevBtn.Add_Click({ Show-TourStep ($script:TourStep - 1) })
+    $script:TourCloseBtn.Add_Click({ Stop-Tour })
     $closeBtn = $win.FindName('CloseBtn')
     $script:AppIconImg = $win.FindName('AppIconImg')
 
@@ -3618,12 +4872,8 @@ function Init-App {
     $script:SearchBox.Text = ''
     $script:SearchBox.ToolTip = 'חיפוש בין המשימות לפי שם או תיאור'
     $script:SearchWrap.Visibility = 'Collapsed'
-    $script:QuickBox.ToolTip = 'הוספה מהירה: כתבו משימה, אופציונלי עם שעה (לדוגמה: שיחת טלפון 09:30) ולחצו Enter'
+    $script:QuickBox.ToolTip = 'הוספה מהירה: כתבו משימה, אופציונלי עם שעה ויום (לדוגמה: שיחת טלפון מחר 09:30, או: לקחת ויטמין כל יום 08:00) ולחצו Enter. אפשר להוסיף #קטגוריה, סימן ! למשימה חשובה, או את המילה מתישהו'
     $script:QuickHint = $win.FindName('QuickHint')
-
-    $today = Get-Date
-    $he = New-Object System.Globalization.CultureInfo('he-IL')
-    $script:TopDate.Text = $today.ToString('dddd, d בMMMM', $he)
 
     $addHandler = [System.Windows.RoutedEventHandler]{ param($s, $e) Handle-ListClick $s $e }
     $script:TaskList.AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent, $addHandler)
@@ -3654,21 +4904,10 @@ function Init-App {
     $closeBtn.Add_Click({ $script:Window.Hide() })
     function Open-DetailedDialog {
         $text = $script:QuickBox.Text.Trim()
-        $title = $text
-        $time = ''
-        $tm = [regex]::Match($text, '\b(\d{1,2}:\d{2})\b')
-        if ($tm.Success) {
-            $cand = $tm.Value
-            if (Get-TimeSpanSafe $cand) {
-                $time = $cand
-                $title = ($text.Substring(0, $tm.Index) + ' ' + $text.Substring($tm.Index + $tm.Length)) -replace '\s+', ' '
-                $title = $title.Trim()
-                if (-not $title) { $title = $text }
-            }
-        }
         # The text moves into the detailed dialog - the quick box starts clean.
         $script:QuickBox.Clear()
-        Show-TaskDialog $null $title $time
+        if ($text) { $q = ConvertFrom-QuickText $text; Show-TaskDialog $null $q.Title '' $q }
+        else { Show-TaskDialog $null }
     }
     $script:AddBtn.Add_Click({ Open-DetailedDialog })
     $script:AddBtn.Add_KeyDown({
@@ -3709,6 +4948,7 @@ function Init-App {
             if ($script:SearchWrap.Visibility -eq 'Collapsed') { $script:SearchWrap.Visibility = 'Visible' }
             $script:SearchBox.Focus()
         }
+        elseif ($_.Key -eq 'Escape' -and $script:TourStep -ge 0 -and $script:DlgOverlay.Visibility -ne 'Visible') { $_.Handled = $true; Stop-Tour }
         elseif ($script:DlgOverlay.Visibility -eq 'Visible') {
             if ($_.Key -eq 'Escape') {
                 $_.Handled = $true
@@ -3739,6 +4979,7 @@ function Init-App {
             'tomorrow' = $script:FiltTomorrow
             'week' = $script:FiltWeek
             'all' = $script:FiltAll
+            'someday' = $script:FiltSomeday
         }
         foreach ($k in $map.Keys) {
             if ($k -eq $script:Filter) {
@@ -3763,11 +5004,48 @@ function Init-App {
             }
         }
     }
+    $script:SettingsScroll = $script:SettingsPopup.FindName('SettingsScroll')
+    function Update-ScaleButtons {
+        foreach ($n in 100, 115, 130) {
+            $b = $script:SettingsPopup.FindName("Scale${n}Btn")
+            $on = $n -eq $script:UiScale
+            $b.Background = Get-Brush $(if ($on) { '#4F46E5' } else { $script:SurfaceCard })
+            $b.Foreground = Get-Brush $(if ($on) { '#FFFFFF' } else { '#374151' })
+        }
+    }
+    Update-ScaleButtons
+    foreach ($n in 100, 115, 130) {
+        $b = $script:SettingsPopup.FindName("Scale${n}Btn")
+        $b.Tag = $n
+        $b.Add_Click({ Set-Scale ([int]$this.Tag); Update-ScaleButtons; Save-Settings })
+    }
+    $script:HotkeyCheck = $script:SettingsPopup.FindName('HotkeyCheck')
+    if ($script:HotkeyOn) { $script:HotkeyCheck.IsChecked = Set-Hotkey $true }
+    $script:HotkeyCheck.Add_Click({
+        $script:HotkeyOn = $script:HotkeyCheck.IsChecked -eq $true
+        if (-not (Set-Hotkey $script:HotkeyOn)) {
+            $script:HotkeyCheck.IsChecked = $false
+            $script:SettingsPopup.IsOpen = $false
+            [void](Show-MessageDialog 'הקיצור Ctrl+Alt+רווח כבר בשימוש של תוכנה אחרת.' 'הוספה מהירה')
+        }
+        Save-Settings
+    })
+    $script:MorningCheck = $script:SettingsPopup.FindName('MorningCheck')
+    $script:MorningCheck.IsChecked = $script:MorningOn
+    $script:MorningCheck.Add_Click({ $script:MorningOn = $script:MorningCheck.IsChecked -eq $true; Save-Settings })
+
+    function Refresh-Theme {
+        Apply-Theme
+        Update-ScaleButtons
+        Update-ThemeButtons
+        Update-FilterButtons
+        Update-PinButton
+        Refresh-List
+    }
     function Set-ThemeMode($mode) {
         $script:ThemeMode = $mode
         Save-Settings
-        Update-ThemeButtons
-        Show-MessageDialog 'נושא הצבעים יחול מההפעלה הבאה של התוכנה.' 'ערכת צבעים' | Out-Null
+        Refresh-Theme
     }
 
     $script:Filter = 'today'
@@ -3776,6 +5054,7 @@ function Init-App {
     $script:FiltTomorrow.Add_Click({ $script:Filter = 'tomorrow'; Update-FilterButtons; Refresh-List })
     $script:FiltWeek.Add_Click({ $script:Filter = 'week'; Update-FilterButtons; Refresh-List })
     $script:FiltAll.Add_Click({ $script:Filter = 'all'; Update-FilterButtons; Refresh-List })
+    $script:FiltSomeday.Add_Click({ $script:Filter = 'someday'; Update-FilterButtons; Refresh-List })
 
     $autoOn = Test-Path -LiteralPath (Get-StartupShortcut)
     $script:AutoStartCheck.IsChecked = $autoOn
@@ -3870,6 +5149,9 @@ function Init-App {
     })
 
     Load-Tasks
+    # Left behind only if the app was stopped in the middle of the guide.
+    Remove-PracticeTasks
+    Backup-Tasks
     Ensure-FirstRunSample
     $missed = @(Initialize-Notified)
     Refresh-List
@@ -3904,9 +5186,10 @@ function Init-App {
         $iconSrc = New-WpfIcon
         if ($null -ne $iconSrc) { $script:AppIconImg.Source = $iconSrc }
     }
-    $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $wa = Get-WorkArea ([System.Windows.Forms.Screen]::PrimaryScreen)
     $win.Left = [double]$wa.Left
-    $win.Top = [double]$wa.Bottom - $win.Height
+    $win.Top = $wa.Bottom - $win.Height
+    Set-Scale $script:UiScale
 
     $hint = $win.FindName('TrayHint')
     if ($null -ne $hint) { $hint.Text = $hint.Text + " · גרסה $($script:AppVersion)" }
@@ -3945,6 +5228,10 @@ function Init-App {
             })
             $script:EntranceTimer.Start()
         } catch {}
+        if ($script:TourPending) {
+            $script:TourPending = $false
+            [void]$script:Window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::ApplicationIdle, [Action]{ Start-Tour 0 })
+        }
     })
 
     # Manual launches (via the launcher's --show, or any start that is not the
@@ -3952,6 +5239,7 @@ function Init-App {
     # "start minimized" enabled keeps the window hidden in the tray.
     if (-not ($script:AutoStart -and $script:StartMinimized)) { $win.Show() }
     if ($missed.Count -gt 0) { Show-MissedToast $missed }
+    if ($script:TasksBackup) { Show-FatalError "עותק של הקובץ נשמר כאן:`r`n$($script:TasksBackup)" 'לא ניתן היה לקרוא את קובץ המשימות, ולכן הרשימה ריקה.' }
     $script:App.Run()
 }
 

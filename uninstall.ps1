@@ -24,8 +24,17 @@ Write-Host 'נמחקו קיצורי הדרך (שולחן העבודה, תפרי�
 $ans = Read-Host 'למחוק גם את קבצי התוכנה (כולל המשימות שלך)? [N/y]'
 if ($ans -match '^[yY]') {
     if (Test-Path -LiteralPath $dest) {
+        # A running copy keeps its files locked and would write the tasks back on exit.
+        $exe = Join-Path $dest 'DailyTasks.exe'
+        Get-Process -Name DailyTasks -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | ForEach-Object {
+            $_ | Stop-Process -Force -ErrorAction SilentlyContinue
+            [void]$_.WaitForExit(3000)
+        }
+        Set-Location $env:TEMP
         Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "נמחקה התיקייה $dest"
+        $left = @(Get-ChildItem -LiteralPath $dest -Recurse -Force -File -ErrorAction SilentlyContinue)
+        if ($left.Count -eq 0) { Write-Host "נמחקו כל הקבצים מהתיקייה $dest" }
+        else { Write-Host "חלק מהקבצים לא נמחקו. סגרו את התוכנה ומחקו ידנית את התיקייה $dest" -ForegroundColor Yellow }
     }
 } else {
     Write-Host "הקבצים נשמרו ב- $dest (מומלץ לגבות את tasks.json)."

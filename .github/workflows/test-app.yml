@@ -43,3 +43,23 @@ jobs:
         run: |
           ./tools/tests/run.ps1 -Body reminders
           exit $LASTEXITCODE
+      - name: Robustness
+        shell: powershell
+        run: |
+          ./tools/tests/run.ps1 -Body robustness
+          exit $LASTEXITCODE
+      - name: Features
+        shell: powershell
+        run: |
+          ./tools/tests/run.ps1 -Body features
+          exit $LASTEXITCODE
+      - name: Extras
+        shell: powershell
+        run: |
+          ./tools/tests/run.ps1 -Body extras
+          exit $LASTEXITCODE
+      - name: Guide
+        shell: powershell
+        run: |
+          ./tools/tests/run.ps1 -Body guide
+          exit $LASTEXITCODE

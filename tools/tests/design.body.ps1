@@ -19,7 +19,7 @@ try {
     Check 'drag: reorder moves the task' (($script:Tasks.Id -join ',') -eq 'late,done,later')
 
     Show-CardMenu $script:AddBtn $script:Tasks[0]
-    Check 'card menu: edit and delete' ($script:CardMenu.Items.Count -eq 2)
+    Check 'card menu: edit first, delete last' ($script:CardMenu.Items[0].Header -eq 'עריכה' -and $script:CardMenu.Items[$script:CardMenu.Items.Count - 1].Header -eq 'מחיקה')
     $script:CardMenu.IsOpen = $false
 
     $click = New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)
