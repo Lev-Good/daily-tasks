@@ -350,3 +350,9 @@ Complete (code + docs); runtime visual check (credit in settings, sample in list
 - `tools/tests/hebrew.body.ps1`; expected dates come from an independent library (pyluach).
 - `test-app.yml` now runs every test body as its own parallel job.
 - A real reset and restart through `DailyTasks.exe` was run once on a Windows runner.
+
+### Recheck of the Hebrew/Gregorian sync (same version)
+- A yearly or monthly date typed without a year is anchored in the past when it does not exist every year (`Get-HebrewAnchor`); otherwise Adar I and the 30th skipped years.
+- `Get-HebrewCulture` ignores the calendar chosen in Windows. Never use a bare `CultureInfo('he-IL')` for display.
+- The dialog says so when a missing 30th becomes the 29th. The DatePicker uses he-IL, day before month.
+- CI runs every test body twice, the second time in a process that starts with the Hebrew calendar (`run.ps1 -HebrewCalendar`). The runner does not apply the real Windows setting.
