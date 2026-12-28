@@ -4417,10 +4417,15 @@ function Set-Scale([int]$percent) {
     $script:SettingsPopup.Child.LayoutTransform = New-Object System.Windows.Media.ScaleTransform($k, $k)
     $script:SettingsScroll.MaxHeight = [math]::Max(200, $area.Height / $k - 60)
     $bottom = $win.Top + $win.Height
-    $win.MinWidth = 340 * $k
-    $win.MinHeight = [math]::Min(500 * $k, $area.Height)
-    $win.Width = [math]::Max($win.MinWidth, $win.Width / $old * $k)
-    $win.Height = [math]::Max($win.MinHeight, [math]::Min($win.Height / $old * $k, $area.Height))
+    # Computed first: raising the minimum already resizes the window.
+    $minW = 340 * $k
+    $minH = [math]::Min(500 * $k, $area.Height)
+    $w = [math]::Max($minW, $win.Width / $old * $k)
+    $h = [math]::Max($minH, [math]::Min($win.Height / $old * $k, $area.Height))
+    $win.MinWidth = $minW
+    $win.MinHeight = $minH
+    $win.Width = $w
+    $win.Height = $h
     # It grows upwards, away from the taskbar.
     $win.Top = [math]::Max($area.Top, $bottom - $win.Height)
     $script:UiScale = $percent

@@ -58,13 +58,13 @@ try {
     Check 'skip: offered for a repeating task' ($script:CardMenu.Items.Count -eq 3); $script:CardMenu.IsOpen = $false
     Skip-Today 'd'
     At '2026-03-03T13:01:00'
-    Check 'skip: hidden and silent today' ((Views).Count -eq 0 -and $script:OpenToasts.Count -eq 0)
+    Check 'skip: hidden and silent today' (@(Views).Count -eq 0 -and $script:OpenToasts.Count -eq 0)
     $script:Tasks[0].Completed['2026-03-04'] = $true
     $global:FakeNow = [datetime]'2026-03-04T12:00:00'
     Check 'skip: the streak goes on' ((Get-Streak) -eq 3)
     $global:FakeNow = [datetime]'2026-03-03T12:00:00'
     Undo-Remove
-    Check 'skip: undo' ((Views).Count -eq 1)
+    Check 'skip: undo' (@(Views).Count -eq 1)
 
     # --- steps
     $script:Tasks = @((T 'once' '18:00' 'Once' '2026-03-03'), (T 'daily' '18:00' 'Daily'))
