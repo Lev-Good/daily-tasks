@@ -1327,7 +1327,7 @@ function Invoke-WheelScroll($sv, $e) {
 
 # Arrows, Page Up/Down, Home and End scroll the tasks, also while a text box has the focus.
 function Invoke-KeyScroll($e) {
-    if ($e.Handled -or [System.Windows.Input.Keyboard]::Modifiers -ne 'None') { return }
+    if ($e.Handled -or [int][System.Windows.Input.Keyboard]::Modifiers -ne 0) { return }
     if ($script:DlgOverlay.Visibility -eq 'Visible' -or $script:TourStep -ge 0) { return }
     # Keys of an open menu or of the settings panel pass here too; they are not for the list.
     $from = $e.OriginalSource
