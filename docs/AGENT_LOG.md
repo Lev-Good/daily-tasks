@@ -1,5 +1,16 @@
 # Agent Log
 
+## 2026-12-28 — v1.5.3 (unreleased): bug review
+
+### Done
+- `DailyTasks.ps1`: safe load of tasks.json (missing fields, backup of a damaged file), pixel-to-DIP conversion for window positions, completion of one-time tasks (`Test-TaskDone`), midnight and invalid-time handling, nested dialog frames, manual update check feedback, streak. Full list in CHANGELOG.
+- `uninstall.ps1`: closes the running copy and reports leftovers.
+
+### Tests
+- CI on Windows: new `robustness` body. 150% scaling is simulated; a real scaled display and the uninstaller were not exercised.
+
+---
+
 ## 2026-12-27 — v1.5.1: reminders and notification window
 
 ### Done
