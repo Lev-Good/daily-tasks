@@ -332,3 +332,21 @@ Complete; runtime verification of the real toast click left for the user.
 
 ### Status
 Complete (code + docs); runtime visual check (credit in settings, sample in list) left for the user.
+
+---
+
+## 2026-12-28 — v1.8.0: Hebrew dates, new sounds, deleting data
+
+### Decisions
+- `Date` stays Gregorian `yyyy-MM-dd`. The Hebrew date is always computed with .NET `HebrewCalendar` (1583-2239). `HebrewYearly` / `HebrewMonthly` are anchored to that day.
+- Month numbers in the code are those of a leap year (6 = Adar I, 7 = Adar II); 14 = Adar of a regular year.
+- `HebrewAdar` (1 / 2 / 3 = both) and `HebrewShort` (`last` / `next`) hold the user's custom; the app only offers the choice.
+- The thread culture is forced to the Gregorian calendar; `Repair-Day` fixes days written earlier under a Hebrew Windows calendar.
+- Calendar export writes real days (10 years / 24 months) with `X-DAILYTASKS-HEBREW`, which our own import turns back into one task.
+- Sounds are synthesized at first start into `sounds\<id>-2.wav`. Raise the number when changing a sound. `sound.wav` and `success.wav` are no longer shipped.
+- Full reset sets `$script:NoSave`, deletes known files only, releases the mutex and starts a new copy.
+
+### Tests
+- `tools/tests/hebrew.body.ps1`; expected dates come from an independent library (pyluach).
+- `test-app.yml` now runs every test body as its own parallel job.
+- A real reset and restart through `DailyTasks.exe` was run once on a Windows runner.
