@@ -62,6 +62,39 @@ try {
     $sp.FindName('SettingsCloseBtn').RaiseEvent($click); Pump 200
     Check 'settings: X closes and frees the button' (-not $sp.IsOpen -and -not $script:SettingsBtn.IsChecked -and $script:SettingsBtn.IsHitTestVisible)
 
+    # Scrolling
+    $script:Tasks = @(1..30 | ForEach-Object { T "t$_" '23:00' $false }); Refresh-List; Pump 300
+    $sv = Get-TaskScrollViewer
+    function Wheel([int]$delta, [int]$times) {
+        for ($i = 0; $i -lt $times; $i++) {
+            $e = New-Object System.Windows.Input.MouseWheelEventArgs([System.Windows.Input.Mouse]::PrimaryDevice, 0, $delta)
+            $e.RoutedEvent = [System.Windows.UIElement]::MouseWheelEvent;
+            $sv.RaiseEvent($e); $sv.UpdateLayout()
+        }
+        Pump 50
+    }
+    function Key([string]$key, $on = $script:Window) {
+        $e = New-Object System.Windows.Input.KeyEventArgs([System.Windows.Input.Keyboard]::PrimaryDevice, [System.Windows.PresentationSource]::FromVisual($on), 0, $key)
+        $e.RoutedEvent = [System.Windows.UIElement]::PreviewKeyDownEvent; $on.RaiseEvent($e); Pump 50; $e.Handled
+    }
+    $one = 16 * [System.Windows.SystemParameters]::WheelScrollLines
+    $sv.ScrollToTop(); Pump 50; Wheel -120 1; $notch = $sv.VerticalOffset
+    $sv.ScrollToTop(); Pump 50; Wheel -12 10; $tiny = $sv.VerticalOffset
+    Check "scroll: ten tiny touch moves equal one wheel step ($tiny, $notch)" ([math]::Abs($notch - $one) -lt 1 -and [math]::Abs($tiny - $one) -lt 1)
+    Wheel 120 3; Check 'scroll: up again, stops at the top' ($sv.VerticalOffset -eq 0)
+    [void](Key 'Down'); $a = $sv.VerticalOffset; [void](Key 'Down'); $b = $sv.VerticalOffset; [void](Key 'Up')
+    Check "keys: arrows ($a, $b, $($sv.VerticalOffset))" ($a -eq 48 -and $b -eq 96 -and $sv.VerticalOffset -eq 48)
+    [void](Key 'End'); $end = $sv.VerticalOffset -ge $sv.ScrollableHeight - 1; [void](Key 'PageUp'); $pg = $sv.VerticalOffset -lt $sv.ScrollableHeight - 50; [void](Key 'Home')
+    Check 'keys: End, Page Up, Home' ($end -and $pg -and $sv.VerticalOffset -eq 0)
+    $script:QuickBox.Text = 'abc'
+    Check 'keys: arrows also from the text line, Home stays with the text' ((Key 'Down' $script:QuickBox) -and $sv.VerticalOffset -eq 48 -and -not (Key 'Home' $script:QuickBox) -and -not (Key 'A' $script:QuickBox))
+    $script:QuickBox.Text = ''
+    $script:DlgOverlay.Visibility = 'Visible'
+    Check 'keys: an open dialog keeps its keys' (-not (Key 'Down') -and $sv.VerticalOffset -eq 48)
+    $script:DlgOverlay.Visibility = 'Collapsed'
+    $sp.IsOpen = $true; Pump 200
+    Check 'keys: settings keep their keys' (-not (Key 'Down' $script:SoundVolumeSlider) -and $sv.VerticalOffset -eq 48); $sp.IsOpen = $false
+
     # The dialog blocks in a nested frame, so it is filled and saved from a timer.
     $script:Tasks = @()
     $script:t = New-Object System.Windows.Threading.DispatcherTimer

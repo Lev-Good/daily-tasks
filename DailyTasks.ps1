@@ -152,7 +152,7 @@ $script:InstallExitTimer = $null
 $script:UiErrorShown = $false
 $script:Tray = $null
 $script:App = $null
-$script:AppVersion = '1.8.1'
+$script:AppVersion = '1.8.2'
 $script:UpdateUrl = 'https://api.github.com/repos/Lev-Good/daily-tasks/releases/latest'
 $script:UpdateJob = $null
 $script:UpdateTimer = $null
@@ -1305,6 +1305,47 @@ function Set-RingValue([double]$pct) {
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $large = if ($pct -gt 50) { 1 } else { 0 }
     $script:HeroArc.Data = [System.Windows.Media.Geometry]::Parse([string]::Format($inv, 'M 31,3.5 A 27.5,27.5 0 {0} 1 {1:0.###},{2:0.###}', $large, $x, $y))
+}
+
+# WPF moves a whole wheel step for every wheel message, however small. Touchpads and touch
+# mice send dozens of tiny ones, so lists flew by. Here each message moves by its real size.
+function Invoke-WheelScroll($sv, $e) {
+    if ($e.Handled -or $sv.ScrollableHeight -le 0 -or $sv.TemplatedParent -is [System.Windows.Controls.Primitives.TextBoxBase]) { return }
+    # Drop-down lists count in items, not in pixels.
+    if ($sv.CanContentScroll -and $sv.TemplatedParent -ne $script:TaskList) { return }
+    $lines = [System.Windows.SystemParameters]::WheelScrollLines
+    $step = if ($lines -lt 0) { $sv.ViewportHeight } else { 16.0 * $lines }
+    $sv.ScrollToVerticalOffset($sv.VerticalOffset - $e.Delta / 120.0 * $step)
+    $e.Handled = $true
+}
+
+# Arrows, Page Up/Down, Home and End scroll the tasks, also while a text box has the focus.
+function Invoke-KeyScroll($e) {
+    if ($e.Handled -or [System.Windows.Input.Keyboard]::Modifiers -ne 'None') { return }
+    if ($script:DlgOverlay.Visibility -eq 'Visible' -or $script:TourStep -ge 0) { return }
+    # Keys of an open menu or of the settings panel pass here too; they are not for the list.
+    $from = $e.OriginalSource
+    if ($from -is [System.Windows.Media.Visual]) {
+        $source = [System.Windows.PresentationSource]::FromVisual($from)
+        if ($null -ne $source -and $source.RootVisual -ne $script:Window) { return }
+    }
+    $sv = Get-TaskScrollViewer
+    if ($null -eq $sv) { return }
+    # Holding a key repeats it about 30 times a second, so then each move is small.
+    $step = if ($e.IsRepeat) { 16 } else { 48 }
+    $to = switch ([string]$e.Key) {
+        'Up' { $sv.VerticalOffset - $step }
+        'Down' { $sv.VerticalOffset + $step }
+        { $_ -eq 'PageUp' -or $_ -eq 'Prior' } { $sv.VerticalOffset - $sv.ViewportHeight * 0.85 }
+        { $_ -eq 'PageDown' -or $_ -eq 'Next' } { $sv.VerticalOffset + $sv.ViewportHeight * 0.85 }
+        'Home' { 0 }
+        'End' { $sv.ScrollableHeight }
+    }
+    if ($null -eq $to) { return }
+    # In a text that is being written, Home and End move the cursor.
+    if (@('Home', 'End') -contains [string]$e.Key -and $from -is [System.Windows.Controls.TextBox] -and $from.Text) { return }
+    $sv.ScrollToVerticalOffset($to)
+    $e.Handled = $true
 }
 
 function Refresh-List {
@@ -5726,6 +5767,9 @@ function Init-App {
             Refresh-List
         }
     })
+    $win.Add_PreviewKeyDown({ Invoke-KeyScroll $_ })
+    [System.Windows.EventManager]::RegisterClassHandler([System.Windows.Controls.ScrollViewer], [System.Windows.UIElement]::MouseWheelEvent,
+        [System.Windows.Input.MouseWheelEventHandler]{ param($s, $e) Invoke-WheelScroll $s $e })
     $win.Add_KeyDown({
         if ($_.Key -eq 'F' -and ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)) {
             $_.Handled = $true

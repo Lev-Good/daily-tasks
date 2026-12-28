@@ -26,13 +26,13 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyProduct("משימות יומיות")]
 [assembly: System.Reflection.AssemblyCompany("Lev-Good")]
 [assembly: System.Reflection.AssemblyDescription("Daily tasks reminder app for Windows")]
-[assembly: System.Reflection.AssemblyVersion("1.8.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.8.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.8.1")]
+[assembly: System.Reflection.AssemblyVersion("1.8.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.8.2.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.8.2")]
 
 class Program
 {
-    const string Version = "1.8.1";
+    const string Version = "1.8.2";
     const string MutexName = @"Global\DailyTasksApp_Hebrew";
     const string ShowEventName = @"Global\DailyTasksApp_Show";
     const string AckEventName = @"Global\DailyTasksApp_ShowAck";
