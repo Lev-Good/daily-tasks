@@ -890,7 +890,7 @@ function New-TaskView($t, $today, [bool]$isToday) {
         Time = $t.Time
         TimeDisplay = if ($t.Repeat -eq 'Someday') { '' } else { $t.Time }
         Important = [bool]$t.Important
-        ImportantText = if ($t.Important) { 'חשוב' } else { '' }
+        ImportantText = if ($t.Important) { 'חשוב' + [string][char]0xA0 + [char]0xA0 } else { '' }
         CatText = [string]$t.Category
         CatBrush = if ($t.Category) { Get-CategoryColor $t.Category } else { $script:ThemeTokens['MUT'] }
         TagVisibility = if ($t.Important -or $t.Category) { 'Visible' } else { 'Collapsed' }
@@ -4132,11 +4132,11 @@ $script:MainXaml = @'
       <StackPanel Grid.Row="3" Margin="16,0,16,8">
         <Border Background="@CARD@" BorderBrush="@BORDER@" BorderThickness="1" CornerRadius="11" Padding="3">
           <UniformGrid Columns="5">
-            <Button x:Name="FiltToday" Content="היום" Style="{StaticResource FilterStyle}"/>
-            <Button x:Name="FiltTomorrow" Content="מחר" Style="{StaticResource FilterStyle}"/>
-            <Button x:Name="FiltWeek" Content="השבוע" Style="{StaticResource FilterStyle}"/>
-            <Button x:Name="FiltAll" Content="הכל" Style="{StaticResource FilterStyle}"/>
-            <Button x:Name="FiltSomeday" Content="מתישהו" Style="{StaticResource FilterStyle}" ToolTip="משימות בלי תאריך"/>
+            <Button x:Name="FiltToday" Content="היום" Style="{StaticResource FilterStyle}" Padding="2,6"/>
+            <Button x:Name="FiltTomorrow" Content="מחר" Style="{StaticResource FilterStyle}" Padding="2,6"/>
+            <Button x:Name="FiltWeek" Content="השבוע" Style="{StaticResource FilterStyle}" Padding="2,6"/>
+            <Button x:Name="FiltAll" Content="הכל" Style="{StaticResource FilterStyle}" Padding="2,6"/>
+            <Button x:Name="FiltSomeday" Content="מתישהו" Style="{StaticResource FilterStyle}" Padding="2,6" ToolTip="משימות בלי תאריך"/>
           </UniformGrid>
         </Border>
         <Button x:Name="CatBtn" Visibility="Collapsed" HorizontalAlignment="Left" Margin="0,6,0,0" FontSize="12.5" Style="{StaticResource IconBtnStyle}" ToolTip="סינון לפי קטגוריה"/>
@@ -4211,7 +4211,7 @@ $script:MainXaml = @'
                         </TextBlock.Style>
                       </TextBlock>
                       <StackPanel Orientation="Horizontal" Visibility="{Binding TagVisibility}">
-                        <TextBlock Text="{Binding ImportantText}" FontSize="12" FontWeight="Bold" Foreground="@LATE@" Margin="0,0,8,0"/>
+                        <TextBlock Text="{Binding ImportantText}" FontSize="12" FontWeight="Bold" Foreground="@LATE@"/>
                         <TextBlock Text="{Binding CatText}" FontSize="12" FontWeight="SemiBold" Foreground="{Binding CatBrush}"/>
                       </StackPanel>
                       <TextBlock Text="{Binding SubText}" FontSize="12.5" Foreground="{Binding SubBrush}" TextWrapping="Wrap"/>
