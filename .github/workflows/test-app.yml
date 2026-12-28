@@ -53,3 +53,8 @@ jobs:
         run: |
           ./tools/tests/run.ps1 -Body features
           exit $LASTEXITCODE
+      - name: Extras
+        shell: powershell
+        run: |
+          ./tools/tests/run.ps1 -Body extras
+          exit $LASTEXITCODE
