@@ -80,17 +80,20 @@ try {
 
     # --- an error message on top of the edit dialog must not leave it waiting forever
     $script:Tasks = @(); $script:step = 0; $script:msgSeen = $false
+    # Two timers: a timer does not tick again while its own handler waits for the message.
     $script:t = New-Object System.Windows.Threading.DispatcherTimer
     $script:t.Interval = [TimeSpan]::FromMilliseconds(500)
-    $script:t.Add_Tick({
+    $script:t.Add_Tick({ $script:t.Stop(); & $script:DlgSaveAction })      # empty title: shows the error
+    $script:t2 = New-Object System.Windows.Threading.DispatcherTimer
+    $script:t2.Interval = [TimeSpan]::FromMilliseconds(1500)
+    $script:t2.Add_Tick({
         $script:step++
-        if ($script:step -eq 1) { & $script:DlgSaveAction }      # empty title: shows the error
-        elseif ($script:step -eq 2) {
+        if ($script:step -eq 1) {
             $script:msgSeen = $script:DlgMsgContent.Visibility -eq 'Visible'
             $ok = @($script:DlgMsgContent.Children)[-1].Children[0]
             $ok.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
-        } elseif ($script:step -eq 3) {
-            $script:t.Stop()
+        } else {
+            $script:t2.Stop()
             $script:dlgRowsPanel.Children[0].Children[0].Text = 'fixed'
             & $script:DlgSaveAction
         }
@@ -99,7 +102,7 @@ try {
     $script:dog = New-Object System.Windows.Threading.DispatcherTimer
     $script:dog.Interval = [TimeSpan]::FromSeconds(15)
     $script:dog.Add_Tick({ Write-Host 'FAIL  dialog: never returned after an error message'; [Environment]::Exit($script:fails + 1) })
-    $script:t.Start(); $script:dog.Start()
+    $script:t.Start(); $script:t2.Start(); $script:dog.Start()
     Show-TaskDialog $null '' '9:05'
     $script:dog.Stop()
     Check 'dialog: closes after an error message was shown' ($script:msgSeen -and $script:Tasks.Count -eq 1 -and $script:Tasks[0].Time -eq '09:05')
